@@ -283,6 +283,20 @@ footer{max-width:960px;margin:40px auto 0;padding:18px 20px 36px;display:flex;ju
 .amigo-desc{margin:10px 0 0;font-style:italic;overflow-wrap:anywhere}
 
 @media (prefers-reduced-motion:reduce){.bulb{animation:none}.confetti{display:none}.scratch canvas{transition:none}}
+/* Mascota sin PetzID y lista de deseos del paso 2 */
+.man-form{grid-column:1/-1;background:var(--soft);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:6px}
+.man-form label.lb{font-weight:700;font-size:15px;margin-top:6px}
+.man-esp{display:flex;gap:8px;flex-wrap:wrap}
+.man-esp label{display:flex;align-items:center;gap:6px;background:var(--card);border:2px solid var(--line);border-radius:999px;padding:6px 14px;cursor:pointer;font-size:15px}
+.man-esp label:has(input:checked){border-color:var(--pine);background:var(--ok)}
+.man-esp input{accent-color:var(--pine);margin:0}
+.man-foto{display:flex;align-items:center;gap:12px;margin-top:6px}
+.man-foto .ft{width:64px;height:64px;border-radius:14px;background:var(--card);display:grid;place-items:center;font-size:30px;overflow:hidden;flex:none}
+.man-foto .ft img{width:100%;height:100%;object-fit:cover}
+.man-ver{grid-column:1/-1}
+.ideas-pre{margin:14px 0 0;padding:14px;border:2px dashed var(--line);border-radius:16px}
+.ideas-pre h3{margin:0;font-size:17px}
+.ideas-pre .wishes li{min-height:44px}
 /* Pago dentro de la página (checkout embebido de Recurrente) */
 .pago-embed{margin:16px 0 4px;border:2px solid var(--pine);border-radius:18px;background:var(--card);overflow:hidden}
 .pe-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--ok);font-size:15px}
@@ -571,7 +585,7 @@ const CONFIG={
   cupon:{codigo:'AMIGOXMAS',monto:25,vence:'31 de enero',tienda:'https://app.revistapetmi.com/tienda.html'}
 };
 const SB=CONFIG.supabaseUrl,KEY=CONFIG.supabaseAnonKey;
-const VERSION_PAGINA='v27';   // súbelo con cada cambio para saber qué versión está publicada
+const VERSION_PAGINA='v28';   // súbelo con cada cambio para saber qué versión está publicada
 const REGISTRO_PETZID='https://app.revistapetmi.com/registro.html';
 /* El intercambio sale de la dirección (?e=identificador); sin ella, el de CONFIG */
 const ED_URL=(new URLSearchParams(location.search).get('e')||'').toLowerCase().replace(/[^a-z0-9-]/g,'');
@@ -813,6 +827,7 @@ function asistente(ya){
         <div id="petzBox"><p class="tiny">Buscando tu cuenta de PetzID…</p></div>
         <div id="mascPre"></div>
         <div id="donaPre"></div>
+        <div id="ideasPre"></div>
         <p class="msg bad" id="err2" role="alert"></p>
         <div class="nav-pasos"><span></span><button class="big-btn" type="button" data-ir="3">Continuar</button></div>
       </div>
@@ -912,6 +927,7 @@ function renderMe(fresh){
   ordenarMe(verAmigo);
   if(verAmigo)renderAmigo(fresh);
   if(pagada&&fresh)cargarDonacion();
+  if(pagada&&fresh&&ideasPend().length)subirIdeasPend().then(()=>renderMe(false));
   pintarCupon(pagada);
   const inscrita=!!i&&['pagada','pendiente_pago'].includes(i.estado);
   if(!inscrita||ASIST_YA)$('#entregaCard').hidden=true;else if(fresh)cargarEntrega();else pintarEntrega();
@@ -962,8 +978,10 @@ async function cargarPetzid(){
     const sl=$('#entregaSlot');if(sl&&ZONAS){sl.innerHTML=entregaCamposHTML(ASIST_YA?miEnt:null);pintarNotaLugar()}
     if(abrirEnPaso){const n=abrirEnPaso;abrirEnPaso=0;irPaso(n)}
   });
-  if(d.tiene_petzid){box.innerHTML=`<div class="petz"><b>🐾 Encontramos tu cuenta de PetzID</b>${esc(nombre||correo)}</div>`;cargarMascota()}
-  else box.innerHTML=`<div class="petz"><b>No encontramos una cuenta de PetzID con ${esc(correo||'tu correo')}</b>Tu amigo secreto le regala a tu mascota. Si ya tiene PetzID con otro correo, <button type="button" class="link-btn" data-salir style="padding:0">entra con ese correo</button>. Si no, <a href="${REGISTRO_PETZID}" target="_blank" rel="noopener">créale su PetzID</a> con este correo y vuelve aquí, o sigue sin ella.</div>`;
+  if(d.tiene_petzid)box.innerHTML=`<div class="petz"><b>🐾 Encontramos tu cuenta de PetzID</b>${esc(nombre||correo)}</div>`;
+  else box.innerHTML=`<div class="petz"><b>No encontramos una cuenta de PetzID con ${esc(correo||'tu correo')}</b>No pasa nada: cuéntanos de tu mascota aquí abajo. Si ya tiene PetzID con otro correo, <button type="button" class="link-btn" data-salir style="padding:0">entra con ese correo</button>.</div>`;
+  cargarMascota();   // con o sin PetzID: sin mascotas en PetzID se piden sus datos a mano
+  pintarIdeasPre();
   $('#uNombre').value=nombre;$('#uWa').value=wa;
   cargarDonacionPre();
 }
@@ -1029,6 +1047,7 @@ function pintarDonacion(){
         :`Con donación, tu amigo secreto dona ${q(don.donacion_q)} en vez de comprarte un regalo, se suma tu envío de ${q(mi.envio_q)} y PetMi entrega ${q(mi.total)} en tu nombre.`}</p>
       <p class="msg" id="donaErr" role="status"></p></div>`;
   }
+  if(DONA_EL.closest('#donaPre'))pintarIdeasPre();
   // Lo de mi amigo secreto (quien regala)
   const da=don.amigo;
   if(!da||!da.dona_a){am.hidden=true;am.innerHTML='';return}
@@ -1063,6 +1082,7 @@ document.addEventListener('change',e=>{
     guardarDona(e.target.value);
   }
   if(e.target.name==='donaTipo'){
+    if(DONA_EL.closest('#donaPre'))pintarIdeasPre();
     if(e.target.value==='regalo'){$('#donaOtraBox').hidden=true;if(don&&don.mi&&don.mi.dona_a)guardarDona('')}
     else{const v=$('#donaSel').value;if(!v)$('#donaSel').focus();else if(v!=='__otra')guardarDona(v);else{$('#donaOtraBox').hidden=false;$('#donaOtra').focus()}}
   }
@@ -1318,7 +1338,7 @@ function irPaso(n){
     const z=zonaElegida();
     $('#envioResumen').innerHTML=z?`<span class="envio-chip">🚚 Envío a ${esc(z.nombre)}: ${q(z.envio_q)}</span>`:'';
     if(z){ponerEnvio(z.envio_q);donaEnvio(z.envio_q)}
-    const el=masc&&masc.mascotas.find(m=>m.uid===masc.elegida);
+    const el=masc&&(masc.mascotas.find(m=>m.uid===masc.elegida)||(!masc.mascotas.length&&masc.manual&&masc.manual.nombre?masc.manual:null));
     const da=don&&don.mi&&don.mi.dona_a;
     const recibe=don?`<p class="tiny" style="margin:8px 0 0"><b>Quieres recibir:</b> ${da?`💚 una donación de ${q(don.mi.total)} a ${esc(da)}, en tu nombre`:'🎁 un regalo'} · <button type="button" class="link-btn" data-ir="2" style="padding:0">cambiar</button></p>`:'';
     $('#resumenFinal').innerHTML=(el?amigoMascotaHTML(el).replace('Le regalas a','Participa'):'')+recibe;
@@ -1332,6 +1352,10 @@ document.addEventListener('click',e=>{
   if(n===3&&!$('#paso2').hidden){   // salir del paso 2: si tiene varias mascotas, que elija una
     if(masc&&masc.mascotas.length>1&&!masc.elegida){$('#err2').textContent='Toca la mascota que participa.';return}
     if(editandoDesc){$('#err2').textContent='Guarda o cancela los datos curiosos antes de seguir.';return}
+    if(masc&&!masc.mascotas.length&&$('#manNom')){   // sin PetzID: su nombre es obligatorio
+      if(!leerManual().nombre){$('#err2').textContent='Escribe el nombre de tu mascota.';$('#manNom').focus();return}
+      if(!masc.local){guardarManual().then(ok=>{if(ok){$('#err2').textContent='';irPaso(3)}});return}
+    }
     const dn=document.querySelector('#donaPre input[name=donaTipo][value=donacion]');
     if(dn&&dn.checked&&!(don&&don.mi&&don.mi.dona_a)){$('#err2').textContent='Elige a qué organización quieres la donación, o marca "Un regalo".';return}
     $('#err2').textContent='';
@@ -1369,6 +1393,11 @@ async function inscribirme(){
     miEnt=g.d;ponerEnvio(miEnt.envio_q);
   }
   if(masc&&masc.local&&masc.elegida)await rpc('tribbi_elegir_mascota',{p_slug:ED,p_uid:masc.elegida});   // la mascota que eligió antes de inscribirse
+  if(masc&&masc.local&&!masc.mascotas.length&&masc.manual&&masc.manual.nombre){   // la mascota sin PetzID
+    const mm=masc.manual,g=await rpc('tribbi_mascota_manual',{p_slug:ED,p_nombre:mm.nombre,p_especie:mm.especie||null,p_foto:mm.foto||null,p_descripcion:mm.descripcion||null});
+    if(g.ok){masc.manual=g.d.manual||mm;masc.local=false}
+  }
+  if(!(don&&don.mi&&don.mi.dona_a))await subirIdeasPend();   // ideas de regalo escritas en el paso 2 (con donación no hacen falta)
   if(don&&don.local&&don.mi.dona_a){   // regalo o donación, elegido en el paso 2
     const g=await rpc('tribbi_mi_donacion',{p_slug:ED,p_dona_a:don.mi.dona_a});
     if(g.ok)don=g.d;
@@ -1466,11 +1495,90 @@ async function cargarMascota(){
   const i=yo&&yo.inscripcion,inscrito=!!i&&!['cancelada','excluida'].includes(i.estado);
   const r=inscrito?await rpc('tribbi_mi_mascota',{p_slug:ED}):await rpc('tribbi_mis_mascotas',{});
   if(!r.ok||!r.d||!Array.isArray(r.d.mascotas)){if(!inscrito){const d=$('#mascPre');if(d)d.innerHTML=''}else $('#mascSec').hidden=true;return}
-  masc=inscrito?Object.assign({local:false},r.d):{local:true,correo:(ses&&ses.email)||'',elegida:(masc&&masc.local&&masc.elegida)||null,puede_cambiar:true,mascotas:r.d.mascotas};
+  masc=inscrito?Object.assign({local:false},r.d):{local:true,correo:(ses&&ses.email)||'',elegida:(masc&&masc.local&&masc.elegida)||null,puede_cambiar:true,mascotas:r.d.mascotas,
+    manual:(masc&&masc.local&&masc.manual)||{}};
+  masc.manual=masc.manual||{};manEdit=false;
   editandoDesc=false;
   if(!masc.elegida&&masc.puede_cambiar&&masc.mascotas.length===1){await elegir(masc.mascotas[0].uid,true);return}
   pintarMascota();
 }
+/* ── Lista de deseos en el paso 2 (con "Un regalo") ──
+   Lo escrito se guarda en este navegador y se sube a la lista de ideas al inscribirse (tribbi_idea_agregar).
+   Si en ese momento no se pudo (por ejemplo, la inscripción aún no está pagada), se vuelve a intentar al pagar. */
+const IDEAS_K=()=>'tribbi_ideas_pend_'+ED;
+const ideasPend=()=>{try{const a=JSON.parse(store.get(IDEAS_K())||'[]');return Array.isArray(a)?a.filter(x=>typeof x==='string'):[]}catch(e){return []}};
+const ponerIdeasPend=a=>{if(a.length)store.set(IDEAS_K(),JSON.stringify(a.slice(0,10)));else store.del(IDEAS_K())};
+function pintarIdeasPre(){
+  const box=$('#ideasPre');if(!box)return;
+  const dona=document.querySelector('#donaPre input[name=donaTipo][value=donacion]');
+  if((dona&&dona.checked)||(don&&don.mi&&don.mi.dona_a)){box.innerHTML='';return}   // pidió donación: no hay regalo que pedir
+  const ya=(yo&&yo.mis_ideas)||[],pend=ideasPend();
+  const li=ya.map(w=>`<li><span>${esc(w.texto)}</span></li>`).join('')
+    +pend.map((t,k)=>`<li><span>${esc(t)}</span><button class="icon-btn" type="button" data-idea-quitar="${k}" aria-label="Quitar idea">×</button></li>`).join('');
+  box.innerHTML=`<div class="ideas-pre"><h3>🎁 ¿Qué te gustaría recibir?</h3>
+    <p class="tiny" style="margin:4px 0 0">Opcional. Tu amigo secreto lo verá al descubrirte. Puede ser para ti o para tu mascota.</p>
+    <div class="wish-form"><input class="field" id="ideaPreIn" maxlength="120" autocomplete="off" placeholder="Ej. collar talla M, juguete que suene, premios sin pollo" aria-label="Idea de regalo">
+      <button class="small-btn" type="button" id="ideaPreAdd">Agregar</button></div>
+    ${li?`<ul class="wishes">${li}</ul>`:''}</div>`;
+}
+function agregarIdeaPre(){
+  const i=$('#ideaPreIn');if(!i)return;const v=i.value.trim().replace(/\s+/g,' ').slice(0,120);if(!v){i.focus();return}
+  const a=ideasPend();if(a.length>=10)return;a.push(v);ponerIdeasPend(a);pintarIdeasPre();const n=$('#ideaPreIn');if(n)n.focus();
+}
+document.addEventListener('click',e=>{
+  if(e.target.id==='ideaPreAdd'){agregarIdeaPre();return}
+  const q=e.target.closest('[data-idea-quitar]');if(q){const a=ideasPend();a.splice(Number(q.dataset.ideaQuitar),1);ponerIdeasPend(a);pintarIdeasPre()}
+});
+document.addEventListener('keydown',e=>{if(e.target.id==='ideaPreIn'&&e.key==='Enter'){e.preventDefault();agregarIdeaPre()}});
+async function subirIdeasPend(){
+  const a=ideasPend();if(!a.length)return;
+  const quedan=[];
+  for(const t of a){const r=await rpc('tribbi_idea_agregar',{p_slug:ED,p_texto:t});if(r.ok){if(yo&&r.d.ideas)yo.mis_ideas=r.d.ideas}else quedan.push(t)}
+  ponerIdeasPend(quedan);
+}
+/* ── Mascota sin PetzID: se escriben sus datos aquí (se guardan en la inscripción, 23_mascota_sin_petzid.sql). No se crea nada en PetzID. ── */
+let manEdit=false;
+const ESPECIES=[['Perro','🐶 Perro'],['Gato','🐱 Gato'],['Otro','🐾 Otro']];
+const manVer=()=>!!masc&&(!masc.puede_cambiar||(!masc.local&&!!(masc.manual||{}).nombre&&!manEdit));
+function manualHTML(){
+  const mm=masc.manual||{};
+  if(manVer())return `<div class="man-ver">${mm.nombre?amigoMascotaHTML(mm).replace('Le regalas a','Participa'):'<p class="tiny">Sin datos de la mascota.</p>'}
+    ${masc.puede_cambiar?`<button class="link-btn" type="button" data-man-editar style="padding:0;margin-top:6px">Editar datos de ${esc(mm.nombre)}</button>`:''}</div>`;
+  return `<div class="man-form">
+    <label class="lb" for="manNom">Nombre de tu mascota</label>
+    <input class="field" id="manNom" maxlength="40" autocomplete="off" value="${esc(mm.nombre||'')}" placeholder="Ej. Luna">
+    <span class="lb" style="font-weight:700;font-size:15px;margin-top:6px">¿Qué es?</span>
+    <div class="man-esp" role="radiogroup" aria-label="Qué es tu mascota">${ESPECIES.map(([v,t])=>`<label><input type="radio" name="manEsp" value="${v}" ${(mm.especie||'Perro')===v?'checked':''}> ${t}</label>`).join('')}</div>
+    <div class="man-foto"><span class="ft">${fotoHTML(mm)}</span><span><span class="tiny" style="display:block;margin-bottom:4px">📷 Foto (opcional)</span>
+      <button class="small-btn alt" type="button" data-man-foto>${mm.foto?'Cambiar foto':'Agregar foto'}</button></span></div>
+    <label class="lb" for="manDesc">✨ Datos curiosos (opcional)</label>
+    <textarea class="field" id="manDesc" maxlength="300" placeholder="Ej. Es una perrita mayor y tranquila, talla M, le encantan los peluches que suenan y es alérgica al pollo.">${esc(mm.descripcion||'')}</textarea>
+    ${masc.local?'':`<div class="fila" style="display:flex;gap:10px;align-items:center;margin-top:6px"><button class="small-btn alt" type="button" id="manGuardar">Guardar</button>${mm.nombre?'<button class="link-btn" type="button" data-man-cancelar>Cancelar</button>':''}</div>`}
+    <p class="tiny" style="margin:4px 0 0">¿Quieres que tenga su perfil de PetzID? <a href="${REGISTRO_PETZID}" target="_blank" rel="noopener">Créale su PetzID</a> (opcional).</p></div>`;
+}
+function leerManual(){
+  const n=$('#manNom');if(!n)return masc&&masc.manual||{};
+  const e=document.querySelector('input[name=manEsp]:checked'),d=$('#manDesc');
+  masc.manual=Object.assign({},masc.manual,{nombre:n.value.trim(),especie:e?e.value:'Perro',descripcion:d?d.value.trim():''});
+  return masc.manual;
+}
+async function guardarManual(){
+  const mm=leerManual();
+  if(!mm.nombre){mascErr('Escribe el nombre de tu mascota.');const n=$('#manNom');if(n)n.focus();return false}
+  if(masc.local)return true;
+  const b=$('#manGuardar');if(b){b.disabled=true;b.textContent='Guardando…'}
+  const r=await rpc('tribbi_mascota_manual',{p_slug:ED,p_nombre:mm.nombre,p_especie:mm.especie||null,p_foto:mm.foto||null,p_descripcion:mm.descripcion||null});
+  if(!r.ok){if(b){b.disabled=false;b.textContent='Guardar'}mascErr(r.d.error==='falta_sql'?'Falta correr 23_mascota_sin_petzid.sql en Supabase.':(r.d.mensaje||'No se pudo guardar. Intenta de nuevo.'));return false}
+  masc.manual=r.d.manual||mm;manEdit=false;pintarMascota();return true;
+}
+document.addEventListener('input',e=>{if(['manNom','manDesc'].includes(e.target.id)&&masc){leerManual();const x=$('#err2');if(x)x.textContent='';mascErr('')}});
+document.addEventListener('change',e=>{if(e.target.name==='manEsp'&&masc){leerManual();const ft=document.querySelector('.man-foto .ft');if(ft&&!masc.manual.foto)ft.innerHTML=fotoHTML(masc.manual)}});
+document.addEventListener('click',async e=>{
+  if(e.target.closest('[data-man-editar]')){manEdit=true;pintarMascota();const n=$('#manNom');if(n)n.focus();return}
+  if(e.target.closest('[data-man-cancelar]')){manEdit=false;cargarMascota();return}
+  if(e.target.id==='manGuardar'){await guardarManual();return}
+  if(e.target.closest('[data-man-foto]')){leerManual();fotoPara='__manual';$('#fotoIn').value='';$('#fotoIn').click()}
+});
 let mascMasAbierto=false;
 function pintarMascota(){
   const dest=mascDestino();if(!dest||!masc)return;
@@ -1478,12 +1586,12 @@ function pintarMascota(){
   if(DONA_EL&&dest.contains(DONA_EL))$('#mineSec').insertBefore(DONA_EL,$('#mineSec').firstChild);
   const lista=masc.mascotas,el=lista.find(m=>m.uid===masc.elegida);
   let txt;
-  if(!lista.length)txt=`Tu amigo secreto le va a regalar a tu mascota. Todavía no hay una mascota en PetzID con tu correo (<b>${esc(masc.correo||'')}</b>).`;
+  if(!lista.length)txt=manVer()?'Tu amigo secreto la verá al descubrirte.':'<b>Cuéntanos de tu mascota.</b> Tu amigo secreto verá su nombre, su foto y sus datos curiosos al descubrirte, para elegirle su regalo.';
   else if(!masc.puede_cambiar)txt='Tu amigo secreto ya la descubrió.';
   else if(!el)txt=`<b>Tienes ${lista.length} mascotas en PetzID. ¿Quién participa en el intercambio?</b> Tócala para elegirla.`;
   else txt=lista.length>1?`<b>Participa ${esc(el.nombre)}.</b> Si prefieres a otra de tus mascotas, tócala.`:`<b>Participa ${esc(el.nombre)}.</b> Tu amigo secreto verá su foto y sus datos curiosos al descubrirte.`;
   let h=`<p class="hint" style="margin:10px 0 0">${txt}</p><div class="mascotas">`;
-  if(!lista.length)h+=`<p style="grid-column:1/-1;margin:0"><a class="small-btn" style="display:inline-block;text-decoration:none" href="${REGISTRO_PETZID}" target="_blank" rel="noopener">Crear su PetzID</a></p><p class="tiny" style="grid-column:1/-1;margin:0">Regístrala con el mismo correo y vuelve a esta página.</p>`;
+  if(!lista.length)h+=manualHTML();
   h+=lista.filter(m=>masc.puede_cambiar||m.uid===masc.elegida).map(m=>{
     const si=m.uid===masc.elegida;
     return `<div class="masc" aria-pressed="${si}">
@@ -1551,7 +1659,7 @@ async function achicar(archivo,max){max=max||800;
 $('#fotoIn').addEventListener('change',async e=>{
   const archivo=e.target.files&&e.target.files[0],uid=fotoPara;if(!archivo||!uid)return;mascErr('');
   if(!/^image\//.test(archivo.type||'')){mascErr('Elige una foto (JPG o PNG).');return}
-  document.querySelectorAll(`[data-foto="${CSS.escape(uid)}"]`).forEach(btn=>{btn.disabled=true;btn.textContent='Subiendo foto…'});
+  document.querySelectorAll(uid==='__manual'?'[data-man-foto]':`[data-foto="${CSS.escape(uid)}"]`).forEach(btn=>{btn.disabled=true;btn.textContent='Subiendo foto…'});
   const fin=m=>{pintarMascota();mascErr(m)};
   const b64=await achicar(archivo);if(!b64)return fin('No pudimos leer esa foto. Prueba con otra.');
   let url=null;
@@ -1561,6 +1669,13 @@ $('#fotoIn').addEventListener('change',async e=>{
       const d=await r.json();if(d&&d.ok&&d.url){url=d.url;break}}catch(_){}
   }
   if(!url)return fin('No pudimos subir la foto. Revisa tu conexión e intenta de nuevo.');
+  if(uid==='__manual'){   // mascota sin PetzID: la foto va con sus datos (ya inscrito se guarda al momento)
+    masc.manual=Object.assign({},masc.manual,{foto:url});
+    if(masc.local||manEdit||!masc.manual.nombre){pintarMascota();return}
+    const g=await rpc('tribbi_mascota_manual',{p_slug:ED,p_nombre:masc.manual.nombre,p_especie:masc.manual.especie||null,p_foto:url,p_descripcion:masc.manual.descripcion||null});
+    if(g.ok)masc.manual=g.d.manual||masc.manual;
+    return fin(g.ok?'':(g.d.mensaje||'No se pudo guardar la foto.'));
+  }
   const r=await rpc('tribbi_mascota_foto',{p_uid:uid,p_url:url});
   if(!r.ok)return fin(r.d.mensaje||'No se pudo guardar la foto.');
   const m=masc.mascotas.find(x=>x.uid===uid);if(m){m.foto=(r.d.mascota&&r.d.mascota.foto)||url;m.tiene_foto=true}
