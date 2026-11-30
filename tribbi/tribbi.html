@@ -283,6 +283,14 @@ footer{max-width:960px;margin:40px auto 0;padding:18px 20px 36px;display:flex;ju
 .amigo-desc{margin:10px 0 0;font-style:italic;overflow-wrap:anywhere}
 
 @media (prefers-reduced-motion:reduce){.bulb{animation:none}.confetti{display:none}.scratch canvas{transition:none}}
+/* Panel: inscritos sin pagar en rojo, ideas visibles */
+tr.sin-pagar td{background:#FDE3E5;color:#9E1528}
+tr.sin-pagar td:first-child{box-shadow:inset 4px 0 0 #D7263D}
+.est-sp{font-weight:700;color:#D7263D;white-space:nowrap}
+:root[data-theme="dark"] tr.sin-pagar td{background:#4A2028;color:#FFD6DB}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) tr.sin-pagar td{background:#4A2028;color:#FFD6DB}}
+.ideas-adm{margin:0;padding-left:18px;min-width:180px}
+.ideas-adm li{margin:0 0 2px}
 /* Mascota sin PetzID y lista de deseos del paso 2 */
 .man-form{grid-column:1/-1;background:var(--soft);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:6px}
 .man-form label.lb{font-weight:700;font-size:15px;margin-top:6px}
@@ -585,7 +593,7 @@ const CONFIG={
   cupon:{codigo:'AMIGOXMAS',monto:25,vence:'31 de enero',tienda:'https://app.revistapetmi.com/tienda.html'}
 };
 const SB=CONFIG.supabaseUrl,KEY=CONFIG.supabaseAnonKey;
-const VERSION_PAGINA='v28';   // súbelo con cada cambio para saber qué versión está publicada
+const VERSION_PAGINA='v29';   // súbelo con cada cambio para saber qué versión está publicada
 const REGISTRO_PETZID='https://app.revistapetmi.com/registro.html';
 /* El intercambio sale de la dirección (?e=identificador); sin ella, el de CONFIG */
 const ED_URL=(new URLSearchParams(location.search).get('e')||'').toLowerCase().replace(/[^a-z0-9-]/g,'');
@@ -1784,6 +1792,7 @@ async function showAdmin(){
   if(!r.ok){if(r.d.error==='sesion')return;show('inicioView');$('#edErr').hidden=false;$('#edErr').className='msg bad';
     $('#edErr').textContent=r.d.error==='admin'?'Esta cuenta no tiene acceso al panel. Corre 2_hacerme_admin.sql con tu correo.':falloAdmin(r,'No se pudo abrir el panel.');return}
   show('adminView');pintarNums(r.d);
+  $('#inscritosBtn').click();   // la lista de inscritos se carga sola al abrir el panel
 }
 function pintarNums(d){
   const items=[['pagadas','inscripciones pagadas'],['pendientes_pago','sin pagar'],['pagadas_sin_ideas','pagadas sin ideas'],['en_sorteo','en el sorteo'],
@@ -1833,13 +1842,24 @@ $('#rutaBtn').onclick=async()=>{
     l.map(x=>`<tr><td class="nw">${esc(x.codigo)}${x.tipo==='rescate'?'<br><span class="tiny">Rescate</span>':''}</td><td>${esc(x.nombre)}</td><td>${esc(x.direccion)}<br><span class="tiny">${esc([x.zona,x.municipio].filter(Boolean).join(', '))}</span></td><td class="nw">${esc(x.whatsapp)}</td></tr>`).join('')}</tbody></table></div>`;
 };
 $('#copiarRuta').onclick=async()=>{try{await navigator.clipboard.writeText(rutaTexto);$('#copiarRuta').textContent='Copiado ✓'}catch(e){prompt('Copia la ruta:',rutaTexto)}};
+/* Inscritos: quien no ha pagado va en rojo; las ideas de regalo se ven completas (24_admin_ideas.sql).
+   Sin ese SQL se muestra solo cuántas ideas tiene, como antes. */
 $('#inscritosBtn').onclick=async()=>{
-  const r=await admin('tribbi_admin_inscripciones'),el=$('#inscritos');
+  const el=$('#inscritos');
+  const [r,ri]=await Promise.all([admin('tribbi_admin_inscripciones'),admin('tribbi_admin_ideas')]);
   if(!r.ok){el.innerHTML=`<p class="msg bad">${esc(falloAdmin(r,'No se pudo cargar.'))}</p>`;return}
+  const det={};if(ri.ok&&Array.isArray(ri.d.inscripciones))ri.d.inscripciones.forEach(x=>{det[x.codigo]=x});
   let l=r.d.inscripciones;if($('#soloPend').checked)l=l.filter(x=>x.estado==='pendiente_pago'||(x.estado==='pagada'&&x.ideas<(ed.min_ideas||1)));
   const nom={pendiente_pago:'Sin pagar',pagada:'Pagada',cancelada:'Cancelada',excluida:'Excluida'};
-  el.innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`<div class="scroll"><table><thead><tr><th>Código</th><th>Nombre</th><th>WhatsApp</th><th>Municipio</th><th>Estado</th><th>Ideas</th><th>Inscripción</th></tr></thead><tbody>${
-    l.map(x=>`<tr><td class="nw">${esc(x.codigo)}</td><td>${esc(x.nombre)}</td><td class="nw">${esc(x.whatsapp)}</td><td>${esc(x.municipio)}</td><td>${esc(nom[x.estado]||x.estado)}</td><td>${Number(x.ideas)}</td><td class="nw">${esc(diaHora(x.creada_en))}</td></tr>`).join('')}</tbody></table></div>`;
+  const sinPagar=l.filter(x=>x.estado==='pendiente_pago').length;
+  const ideasDe=x=>{const d=det[x.codigo];
+    if(!d)return Number(x.ideas)?`${Number(x.ideas)} idea${Number(x.ideas)===1?'':'s'}`:'<span class="tiny">Sin ideas</span>';
+    if(d.dona_a)return `💚 Donación a <b>${esc(d.dona_a)}</b>`;
+    return d.ideas.length?`<ul class="ideas-adm">${d.ideas.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>`:'<span class="tiny">Sin ideas</span>'};
+  el.innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`${sinPagar?`<p class="msg bad" style="margin:8px 0">${sinPagar} sin pagar (en rojo).</p>`:''}${ri.ok?'':'<p class="tiny">Para ver el texto de las ideas, corre 24_admin_ideas.sql en Supabase.</p>'}
+    <div class="scroll"><table><thead><tr><th>Código</th><th>Nombre</th><th>WhatsApp</th><th>Municipio</th><th>Estado</th><th>Ideas de regalo</th><th>Inscripción</th></tr></thead><tbody>${
+    l.map(x=>{const sp=x.estado==='pendiente_pago';
+      return `<tr${sp?' class="sin-pagar"':''}><td class="nw">${esc(x.codigo)}</td><td>${esc(x.nombre)}</td><td class="nw">${esc(x.whatsapp)}</td><td>${esc(x.municipio)}</td><td${sp?' class="est-sp"':''}>${sp?'● ':''}${esc(nom[x.estado]||x.estado)}</td><td>${ideasDe(x)}</td><td class="nw">${esc(diaHora(x.creada_en))}</td></tr>`}).join('')}</tbody></table></div>`;
 };
 $('#soloPend').onchange=()=>{if($('#inscritos').innerHTML)$('#inscritosBtn').click()};
 let correosEspera='';
