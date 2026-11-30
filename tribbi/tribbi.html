@@ -283,6 +283,14 @@ footer{max-width:960px;margin:40px auto 0;padding:18px 20px 36px;display:flex;ju
 .amigo-desc{margin:10px 0 0;font-style:italic;overflow-wrap:anywhere}
 
 @media (prefers-reduced-motion:reduce){.bulb{animation:none}.confetti{display:none}.scratch canvas{transition:none}}
+/* Pago dentro de la página (checkout embebido de Recurrente) */
+.pago-embed{margin:16px 0 4px;border:2px solid var(--pine);border-radius:18px;background:var(--card);overflow:hidden}
+.pe-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--ok);font-size:15px}
+.pe-head span{color:var(--muted);font-size:13px}
+#peCont{background:#fff}
+#peFrame{display:block;width:100%;height:850px;border:0}
+.pago-embed .msg{margin:8px 14px 0}
+.pe-pie{margin:8px 14px 12px!important}
 </style>
 </head>
 <body>
@@ -563,7 +571,7 @@ const CONFIG={
   cupon:{codigo:'AMIGOXMAS',monto:25,vence:'31 de enero',tienda:'https://app.revistapetmi.com/tienda.html'}
 };
 const SB=CONFIG.supabaseUrl,KEY=CONFIG.supabaseAnonKey;
-const VERSION_PAGINA='v26';   // súbelo con cada cambio para saber qué versión está publicada
+const VERSION_PAGINA='v27';   // súbelo con cada cambio para saber qué versión está publicada
 const REGISTRO_PETZID='https://app.revistapetmi.com/registro.html';
 /* El intercambio sale de la dirección (?e=identificador); sin ella, el de CONFIG */
 const ED_URL=(new URLSearchParams(location.search).get('e')||'').toLowerCase().replace(/[^a-z0-9-]/g,'');
@@ -1076,7 +1084,7 @@ document.addEventListener('click',async e=>{
     try{
       const r=await fetch(CONFIG.pagoApi,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tk},body:JSON.stringify({tipo:'donacion',slug:ED})});
       let d={};try{d=await r.json()}catch(_){}
-      if(r.ok&&d.url){location.href=d.url;return}
+      if(r.ok&&d.url){b.disabled=false;m.textContent='';pagoEnPagina(d,'donacion',b);return}
       m.className='msg bad';m.textContent=d.mensaje||'No se pudo abrir el pago. Intenta de nuevo.';
     }catch(_){m.className='msg bad';m.textContent='Sin conexión. Revisa tu internet e intenta de nuevo.'}
     b.disabled=false;
@@ -1303,6 +1311,7 @@ function pintarResumenDatos(){
   $('#campoNombre').hidden=!!nombre;$('#campoWa').hidden=!!wa;
 }
 function irPaso(n){
+  if(n!==4)cerrarPagoEnPagina();   // "← Atrás" con el pago abierto: se cierra el pago
   [2,3,4].forEach(k=>{const el=$('#paso'+k);if(el)el.hidden=k!==n});
   if(n===3)pintarResumenDatos();
   if(n===4){
@@ -1349,6 +1358,7 @@ async function inscribirme(){
     if(r.d.error==='sesion'||r.d.error==='correo'){borrarSesion();abrirLogin();return}
     if(r.d.error==='datos'){const f=r.d.faltan||[];irPaso(3);if(f.includes('nombre'))$('#campoNombre').hidden=false;if(f.includes('whatsapp'))$('#campoWa').hidden=false;$('#err3').textContent='Completa tus datos para seguir.';return}
     err.textContent=r.d.error==='falta_sql'?'Falta correr 14_unirme_con_petzid.sql en Supabase.':(r.d.mensaje||'No se pudo inscribir. Intenta de nuevo.');return}
+  ASIST_YA=true;   // ya quedó inscrito: si cierra el pago y vuelve a intentar, no se inscribe dos veces
   if(ZONAS&&$('#uLugar')&&leerEntrega().dir){   // la dirección y el lugar (de ahí sale el precio del envío)
     const d=leerEntrega(),g=await rpc('tribbi_guardar_entrega',{p_slug:ED,p_lugar:d.lugar,p_zona:d.zona,p_direccion:d.dir,p_ubicacion:d.ubic});
     if(!g.ok){
@@ -1366,6 +1376,44 @@ async function inscribirme(){
   if(r.d.estado==='pagada'){await showMe();return}
   await pagar(b,err);
 }
+/* ── Pago dentro de la página ──
+   El formulario de Recurrente se abre aquí mismo (iframe con ?embed=true), debajo del botón: la persona no sale de PetMi.
+   Es lo mismo que hace la librería oficial recurrente-checkout 0.0.5, escrito aquí para no depender de otro archivo
+   (y para poder cerrarlo y volver a abrirlo: la librería no lo permite).
+   Al aprobarse se pasa por /api/tribbi-pago?accion=volver (confirma el cobro) y regresa con ?pago=ok / ?dona=ok.
+   El webhook de Recurrente también lo confirma. Si el formulario no carga, hay un enlace para abrir la página de Recurrente. */
+let peFila=null,peEscucha=null;
+function pagoEnPagina(d,tipo,boton){
+  const sep=base().includes('?')?'&':'?';
+  const volver=d.volver||(base()+sep+(tipo==='donacion'?'dona=pendiente':'pago=pendiente'));
+  cerrarPagoEnPagina();
+  const url=d.url+(d.url.includes('?')?'&':'?')+'embed=true';
+  const caja=document.createElement('div');caja.id='pagoEmbed';caja.className='pago-embed';
+  caja.innerHTML=`<div class="pe-head"><b>🔒 Pago seguro</b><span>Procesado por Recurrente</span></div>
+    <div id="peCont"><iframe id="peFrame" title="Pago con tarjeta" allow="payment"></iframe></div>
+    <p class="msg" id="peMsg" role="status"></p>
+    <p class="tiny pe-pie">¿No carga? <a href="${esc(d.url)}">Abrir el pago en otra página</a></p>`;
+  // Se esconde solo el botón de pagar. La fila de abajo ("← Atrás") se queda donde siempre, debajo del pago.
+  peFila=boton||null;
+  const ancla=boton?(boton.closest('.nav-pasos')||boton.closest('.fila')||boton):null;
+  if(ancla){ancla.before(caja);boton.hidden=true}else{const c=$('#unirCard')||$('#meView');(c||document.body).appendChild(caja)}
+  $('#peFrame').src=url;
+  const msg=(t,mal)=>{const m=$('#peMsg');if(m){m.className='msg'+(mal?' bad':'');m.textContent=t||''}};
+  peEscucha=ev=>{
+    if(ev.origin!=='https://app.recurrente.com'||!ev.data)return;
+    const t=ev.data.type;
+    if(t==='recurrente-plugin:payment-success'){msg('¡Pago aprobado! Un momento…');location.href=volver}
+    else if(t==='recurrente-plugin:payment-in-progress'){msg('Tu pago está en proceso. Un momento…');location.href=volver}
+    else if(t==='recurrente-plugin:payment-failed')msg(ev.data.error||ev.data.notice||'El pago no se pudo completar. Revisa los datos de tu tarjeta o intenta con otra.',true);
+  };
+  window.addEventListener('message',peEscucha);
+  caja.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+}
+function cerrarPagoEnPagina(){
+  if(peEscucha){window.removeEventListener('message',peEscucha);peEscucha=null}
+  const v=$('#pagoEmbed');if(v)v.remove();
+  if(peFila){peFila.hidden=false;peFila=null}
+}
 async function pagar(b,err){
   b=b instanceof HTMLElement?b:$('#pagarBtn');err=err||$('#inscErr');
   if(ZONAS&&miEnt&&!miEnt.tiene_direccion&&b&&b.id==='pagarBtn'){if(err)err.textContent='Primero escribe tu dirección de entrega (abajo).';const c=$('#entregaCard');if(c)c.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});return}
@@ -1374,7 +1422,7 @@ async function pagar(b,err){
   try{
     const r=await fetch(CONFIG.pagoApi,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tk},body:JSON.stringify({edicion:ED})});
     let d={};try{d=await r.json()}catch(e){}
-    if(r.ok&&d.url){location.href=d.url;return}
+    if(r.ok&&d.url){if(b)b.disabled=false;pagoEnPagina(d,'intercambio',b);return}
     if(err)err.textContent=r.status===404?'El pago en línea todavía no está activado. Ya quedaste inscrito: vuelve pronto para pagar.':(d.mensaje||'No se pudo abrir el pago. Intenta de nuevo.');
   }catch(e){if(err)err.textContent='Sin conexión. Revisa tu internet e intenta de nuevo.'}
   if(b)b.disabled=false;
