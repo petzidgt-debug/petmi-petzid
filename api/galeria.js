@@ -1446,18 +1446,29 @@ export default async function handler(req, res) {
 
     // ── getData — datos completos ─────────────────────────────
     if (action === 'getData') {
-      const response = await fetch(
-        SUPABASE_URL + '/rest/v1/mascotas?uid=neq.PETMI-OFICIAL&select=*&order=created_at.desc',
-        {
-          headers: {
-            'apikey':        SUPABASE_KEY,
-            'Authorization': 'Bearer ' + SUPABASE_KEY
+      // Se pide por páginas de 1000 (Supabase corta en 1000 por consulta) y las más
+      // nuevas van primero; las que no tienen fecha de creación (migradas) van al final.
+      let data = [];
+      for (let off = 0; off < 20000; off += 1000) {
+        const response = await fetch(
+          SUPABASE_URL + '/rest/v1/mascotas?uid=neq.PETMI-OFICIAL&select=*&order=created_at.desc.nullslast,uid.asc&limit=1000&offset=' + off,
+          {
+            headers: {
+              'apikey':        SUPABASE_KEY,
+              'Authorization': 'Bearer ' + SUPABASE_KEY
+            }
           }
-        }
-      );
-      const data = await response.json();
+        );
+        const page = await response.json();
+        if (!Array.isArray(page)) { if (!data.length) return res.status(500).json({ error: 'No se pudo leer mascotas' }); break; }
+        data = data.concat(page);
+        if (page.length < 1000) break;
+      }
+      res.setHeader('Cache-Control', 'no-store');
       const rows = data.map(m => {
-        const r = new Array(31).fill('');
+        const r = new Array(32).fill('');
+        r[0]  = m.created_at     || '';
+        r[31] = m.premium === true;
         r[1]  = m.uid            || '';
         r[2]  = m.nombre         || '';
         r[3]  = m.apodo          || '';
