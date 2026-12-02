@@ -281,7 +281,7 @@ function renderCard(m){
   } else {
     html += '<button onclick="confirmarAngelito(\''+m.uid+'\',\''+m.nombre+'\')" style="flex:1;padding:7px;background:none;color:#764ba2;border:1.5px solid #764ba2;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer">✏️ Editar fecha</button>';
   }
-  html += '<button onclick="descargarIDFamilia(\''+m.uid+'\')" style="flex:1;padding:7px;background:#1a1a2e;color:#fff;border:none;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer">📥 Descargar ID</button>';
+  html += '<button onclick="descargarIDFamilia(\''+m.uid+'\',this)" style="flex:1;padding:7px;background:#1a1a2e;color:#fff;border:none;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer">📥 Descargar ID</button>';
   html += '<button onclick="confirmarEliminar(\''+m.uid+'\',\''+m.nombre+'\')" style="padding:7px 10px;background:#fbeaf0;color:#c0392b;border:none;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer">🗑️</button>';
   html += '</div>';
   html += '</div></div>';
@@ -290,15 +290,45 @@ function renderCard(m){
 
 // 1 oct: mismo dibujo por canvas que usa editar.html, para que el ID
 // descargado desde Mi Familia tenga exactamente el mismo diseño.
-async function descargarIDFamilia(uid){
+// ── Descarga robusta de PNG (escritorio, celular, iPhone, acceso directo en pantalla de inicio) ──
+function petziDescargarPNG(canvas, nombreArchivo, listo){
+  nombreArchivo = String(nombreArchivo||'PetzID.png').replace(/[\\\/:*?"<>|]+/g,'_');
+  function guardarBlob(blob){
+    var url = URL.createObjectURL(blob);
+    var esIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && /Mac/i.test(navigator.platform||''));
+    var a = document.createElement('a');
+    if(esIOS && !('download' in a)){ window.open(url,'_blank'); listo(true,'abierta'); return; }
+    a.href = url; a.download = nombreArchivo; a.style.display = 'none';
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ try{document.body.removeChild(a);}catch(e){} URL.revokeObjectURL(url); }, 4000);
+    listo(true,'descargada');
+  }
+  canvas.toBlob(function(blob){
+    if(!blob){ listo(false); return; }
+    var file=null; try{ file = new File([blob], nombreArchivo, {type:'image/png'}); }catch(e){}
+    var esMovil = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && /Mac/i.test(navigator.platform||''));
+    if(esMovil && file && navigator.canShare && navigator.canShare({files:[file]})){
+      navigator.share({files:[file], title:nombreArchivo})
+        .then(function(){ listo(true,'compartida'); })
+        .catch(function(e){ if(e && e.name==='AbortError'){ listo(true,'cancelada'); } else { guardarBlob(blob); } });
+      return;
+    }
+    guardarBlob(blob);
+  }, 'image/png');
+}
+
+async function descargarIDFamilia(uid, btn){
   var m = misMascotas.find(function(x){ return x.uid === uid; });
   if(!m) return;
-  var btn = event.target;
-  var orig = btn.textContent; btn.textContent = 'Generando...'; btn.disabled = true;
-  var canvas = await generarCanvasPetzID(m);
-  var link=document.createElement('a');link.href=canvas.toDataURL('image/png');link.download='PetzID_'+(m.nombre||'mascota')+'.png';
-  document.body.appendChild(link);link.click();document.body.removeChild(link);
-  btn.textContent=orig;btn.disabled=false;
+  btn = btn || (window.event && window.event.target);
+  var orig = btn ? btn.textContent : ''; if(btn){ btn.textContent = 'Generando...'; btn.disabled = true; }
+  function listo(){ if(btn){ btn.textContent = orig; btn.disabled = false; } }
+  try{
+    var canvas = await generarCanvasPetzID(m);
+    petziDescargarPNG(canvas, 'PetzID_'+(m.nombre||'mascota')+'.png', function(ok){
+      listo(); if(!ok) alert('No se pudo generar el ID. Intenta de nuevo.');
+    });
+  }catch(e){ listo(); alert('No se pudo generar el ID. Intenta de nuevo.'); }
 }
 
 function marcarAparecioFamilia(actId, nombre){
@@ -968,7 +998,7 @@ var IP = {
       IP.drawFamiliar(ctx,W,H,activas,false);
       IP.generateQR(famUrl,70,function(qrImg){
         if(qrImg) ctx.drawImage(qrImg,W-78,H-78,64,64);
-        setTimeout(function(){var l=document.createElement('a');l.href=canvas.toDataURL('image/png');l.download='PetzID_Familiar.png';l.click();IP.toast('Carnet familiar descargado');},300);
+        setTimeout(function(){petziDescargarPNG(canvas,'PetzID_Familiar.png',function(ok,como){IP.toast(!ok?'No se pudo generar el carnet. Intenta de nuevo.':como==='cancelada'?'Descarga cancelada':'Carnet familiar '+(como==='compartida'?'listo para guardar':'descargado'));});},300);
       });
       return;
     }
@@ -1002,7 +1032,7 @@ var IP = {
           }
         }
         fetch('/api/galeria?action=updateCarnetLayout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:m.uid,layout:IP.layout})}).catch(function(){});
-        setTimeout(function(){var l=document.createElement('a');l.href=canvas.toDataURL('image/png');l.download='PetzID_'+(m.nombre||'mascota')+'.png';l.click();IP.toast('Carnet de '+m.nombre+' descargado');},300);
+        setTimeout(function(){petziDescargarPNG(canvas,'PetzID_'+(m.nombre||'mascota')+'.png',function(ok,como){IP.toast(!ok?'No se pudo generar el carnet. Intenta de nuevo.':como==='cancelada'?'Descarga cancelada':'Carnet de '+m.nombre+(como==='compartida'?' listo para guardar':' descargado'));});},300);
       });
     }
 
