@@ -64,7 +64,7 @@ async function generarCanvasPetzID(d){
   if(d.apodo && d.apodo.trim() && d.apodo!=='-'){
     var ap=d.apodo.toUpperCase(); ctx.font='700 17px Arial';
     var bw=ctx.measureText(ap).width+26;
-    ctx.fillStyle='#F4A0B0'; ctx.beginPath(); ctx.roundRect(px,TEAL_H-46,bw,26,13); ctx.fill();
+    ctx.fillStyle='#F4A0B0'; ctx.beginPath(); (function(x,y,w,h,r){ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();})(px,TEAL_H-46,bw,26,13); ctx.fill();
     ctx.fillStyle='#7a1a2e'; ctx.textAlign='center'; ctx.fillText(ap,px+bw/2,TEAL_H-29);
   }
 
