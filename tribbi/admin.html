@@ -59,6 +59,7 @@ td small{display:block;color:var(--muted)}
     <strong>Panel de Tribbi</strong>
     <nav aria-label="Secciones">
       <button data-tab="resumen" aria-current="page">Resumen</button>
+      <button data-tab="nuevas">Nuevas</button>
       <button data-tab="intercambios">Intercambios</button>
       <button data-tab="usuarios">Usuarios</button>
       <button data-tab="cuentas">Cuentas</button>
@@ -81,6 +82,19 @@ td small{display:block;color:var(--muted)}
     <section class="blk">
       <h2>Actividad reciente</h2>
       <ul class="feed" id="feed"></ul>
+    </section>
+  </div>
+
+  <!-- ═══ NUEVAS ═══ -->
+  <div class="wrap" data-panel="nuevas" hidden>
+    <section class="blk">
+      <h2>Nuevas</h2>
+      <p class="lead">Registro de las cuentas, intercambios y personas que se han sumado, de la más reciente a la más antigua.</p>
+      <div class="row"><select class="tb-field buscar" id="nuPeriodo" aria-label="Periodo"><option value="7">Últimos 7 días</option><option value="30">Últimos 30 días</option><option value="90">Últimos 90 días</option><option value="0">Todo</option></select>
+        <select class="tb-field buscar" id="nuTipo" aria-label="Tipo"><option value="">Todo</option><option value="Cuenta">Cuentas</option><option value="Intercambio">Intercambios</option><option value="Persona">Personas</option></select>
+        <button class="tb-link" id="nuRefrescar">Actualizar</button></div>
+      <div class="nums" id="nuNums"></div>
+      <div id="nuLista"></div>
     </section>
   </div>
 
@@ -239,7 +253,7 @@ async function iniciar(){
     abrirLogin(F(r,'No se pudo abrir el panel.'));return}
   $('#loginView').hidden=true;$('#panelView').hidden=false;
   pintarResumen(r.d);
-  const t=(location.hash||'').slice(1);if(['resumen','intercambios','usuarios','cuentas','contactos','bookpal','espera'].includes(t))tab(t);
+  const t=(location.hash||'').slice(1);if(['resumen','nuevas','intercambios','usuarios','cuentas','contactos','bookpal','espera'].includes(t))tab(t);
 }
 $('#salir').onclick=async()=>{await T.salir();abrirLogin()};
 
@@ -249,6 +263,7 @@ function tab(t){
   document.querySelectorAll('[data-panel]').forEach(p=>p.hidden=p.dataset.panel!==t);
   if(location.hash!=='#'+t)history.replaceState(null,'','#'+t);
   if(t==='bookpal'&&!bpCargado)cargarBookpal();
+  if(t==='nuevas')cargarNuevas();
   if(t==='intercambios'&&!exCargado)cargarIntercambios();
   if(t==='usuarios'&&!usCargado)cargarUsuarios();
   if(t==='cuentas')cargarCuentas();
@@ -266,6 +281,34 @@ function pintarResumen(d){
   $('#feed').innerHTML=(d.actividad||[]).length?d.actividad.map(x=>`<li><time>${esc(diaHora(x.cuando))}</time>${esc(x.texto)}</li>`).join(''):'<li>Todavía no hay actividad.</li>';
 }
 $('#gRefrescar').onclick=async()=>{const r=await rpc('tribbi_admin_resumen_global');if(r.ok)pintarResumen(r.d);else sesionPerdida(r)};
+
+/* ═══ Nuevas: registro de cuentas, intercambios y personas nuevas (usa los mismos datos de las otras pestañas) ═══ */
+let nuEventos=[],nuNota='';
+async function cargarNuevas(){
+  $('#nuLista').innerHTML='<p class="tb-msg">Cargando…</p>';
+  const [rc,rx,ru]=await Promise.all([rpc('tribbi_admin_cuentas'),rpc('tribbi_admin_intercambios'),rpc('tribbi_admin_usuarios',{p_buscar:null})]);
+  if([rc,rx,ru].some(sesionPerdida))return;
+  const ev=[],fallos=[];
+  if(rc.ok)(rc.d.cuentas||[]).forEach(x=>ev.push({c:x.creada_en,tipo:'Cuenta',nombre:x.nombre,det:`Dueña: ${x.duena||'—'} · ${Number(x.intercambios)} intercambio(s)${x.marca_propia?' · marca propia':''}`}));else fallos.push('cuentas');
+  if(rx.ok)(rx.d.intercambios||[]).forEach(x=>ev.push({c:x.creada_en,tipo:'Intercambio',nombre:x.nombre,det:`Cuenta: ${x.cuenta||'—'} · ${Number(x.total)} participante(s) · ${!x.publicada?'borrador':x.sorteo_hecho?'sorteo hecho':'sin sortear'}${x.con_envio?' · con envío':''}`}));else fallos.push('intercambios');
+  nuNota='';
+  if(ru.ok){const l=ru.d.usuarios||[];l.forEach(x=>ev.push({c:x.registro,tipo:'Persona',nombre:x.nombre||x.correo,det:x.correo+(x.equipo?' · Equipo Tribbi':'')}));
+    if(l.length<Number(ru.d.total))nuNota=`Personas: el panel entrega ${l.length} de ${Number(ru.d.total)}; las más antiguas pueden no aparecer.`;}else fallos.push('personas');
+  nuEventos=ev.filter(x=>x.c).sort((a,b)=>new Date(b.c)-new Date(a.c));
+  nuFallos=fallos;pintarNuevas();
+}
+let nuFallos=[];
+function pintarNuevas(){
+  const dias=Number($('#nuPeriodo').value),tipo=$('#nuTipo').value,desde=dias?Date.now()-dias*86400000:0;
+  const en=nuEventos.filter(x=>new Date(x.c).getTime()>=desde);
+  const cuenta=t=>en.filter(x=>x.tipo===t).length;
+  $('#nuNums').innerHTML=[['Cuenta','cuentas nuevas'],['Intercambio','intercambios nuevos'],['Persona','personas nuevas']].map(([t,n])=>`<div><b>${cuenta(t)}</b><span>${n}</span></div>`).join('');
+  const l=en.filter(x=>!tipo||x.tipo===tipo);
+  const aviso=(nuFallos.length?`<p class="tb-msg bad">No se pudo cargar: ${esc(nuFallos.join(', '))}.</p>`:'')+(nuNota?`<p class="tb-msg">${esc(nuNota)}</p>`:'');
+  $('#nuLista').innerHTML=aviso+(!l.length?'<p class="tb-msg">No hay registros en este periodo.</p>':`<div class="tb-scroll"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Nombre</th><th>Detalle</th></tr></thead><tbody>${
+    l.map(x=>`<tr><td class="nw">${esc(diaHora(x.c))}</td><td><span class="tb-chip ${x.tipo==='Cuenta'?'ok':x.tipo==='Intercambio'?'warn':''}">${esc(x.tipo)}</span></td><td><b>${esc(x.nombre||'—')}</b></td><td><small>${esc(x.det)}</small></td></tr>`).join('')}</tbody></table></div>`);
+}
+$('#nuPeriodo').addEventListener('change',pintarNuevas);$('#nuTipo').addEventListener('change',pintarNuevas);$('#nuRefrescar').onclick=cargarNuevas;
 
 /* ═══ Intercambios ═══ */
 let exCargado=false,exTodos=[];
