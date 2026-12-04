@@ -23,7 +23,7 @@ import crypto from 'crypto';
 
 export const config = { api: { bodyParser: false } };   // el webhook necesita el cuerpo tal cual llega para revisar la firma
 
-const VERSION = '2026-11-26-b';   // remitente de los correos configurable (WIX_SENDER_EMAIL)
+const VERSION = '2026-12-04';   // al volver de Recurrente, primero los cobros sin confirmar (varias mascotas)
 const SUPABASE_URL = 'https://ilcreewilnkchvozicyp.supabase.co';
 // Llave PÚBLICA (anon) de Supabase: es la misma que va en todas las páginas, no es un secreto.
 const SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlsY3JlZXdpbG5rY2h2b3ppY3lwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwMDU3NTIsImV4cCI6MjA5MzU4MTc1Mn0.X5QoGsMIKU0oWd0q0qvKYxlbb1tZfMvttBxOwL0BCoM';
@@ -170,7 +170,11 @@ export default async function handler(req, res) {
       const t = String(req.query.t || '');   // tipo de cobro: la donación usa la misma inscripción que el envío de quien recibe
       const cobros = await rpc('tribbi_cobros_de_ref', { p_ref: ref });
       let tipo = /^(intercambio|bookpal|donacion)$/.test(t) ? t : 'intercambio', slug = '', estado = 'pendiente';
-      for (const c of (Array.isArray(cobros) ? cobros : []).filter(c => !t || c.tipo === t)) {
+      // Primero los cobros que faltan por confirmar: si la persona pagó antes y ahora paga el envío de otra mascota,
+      // el cobro viejo (ya confirmado) no debe tapar al nuevo.
+      const lista = (Array.isArray(cobros) ? cobros : []).filter(c => !t || c.tipo === t)
+        .sort((x, y) => (x.confirmado_en ? 1 : 0) - (y.confirmado_en ? 1 : 0));
+      for (const c of lista) {
         tipo = c.tipo; slug = c.slug || slug;
         if (c.confirmado_en) { estado = c.resultado && c.resultado.ok === false ? 'revisar' : 'ok'; break; }
         const r = await confirmarSiPagado(c.checkout_id);
