@@ -1,280 +1,2111 @@
-// /api/tribbi-pago.js — cobro del envío de Tribbi (intercambios con envío y BookPal) con Recurrente.
-//
-// POST /api/tribbi-pago                      → abre el cobro en Recurrente y devuelve { url } para mandar a pagar.
-//      { tipo:'donacion', slug } → donación que pidió tu amigo secreto (el monto y la organización salen de Supabase).
-// GET  /api/tribbi-pago?accion=volver&r=...  → a donde regresa Recurrente después de pagar: confirma y regresa a la página.
-// POST /api/tribbi-pago?accion=webhook       → aviso de Recurrente (por si la persona cerró la página antes de regresar).
-// POST /api/tribbi-pago?accion=aviso_sorteo  → { slug }: correo "¡Ya se hizo el sorteo!" a quienes faltan (solo el panel de PetMi).
-//      Manda hasta 20 por llamada y responde { enviados, fallidos, quedan }: la página repite hasta que quedan = 0.
-// GET  /api/tribbi-pago                      → solo muestra la versión, para comprobar que el despliegue está en línea.
-//
-// Seguridad:
-//   · El monto SIEMPRE sale de Supabase, nunca de lo que mande la página.
-//   · Un pago solo se marca cuando la API de Recurrente dice que ESE cobro está pagado ("paid"). El aviso del webhook
-//     y el regreso del navegador solo disparan esa revisión; nunca se cree en lo que traen.
-//   · Las llaves viven en Vercel (Settings → Environment Variables), nunca en este archivo:
-//       RECURRENTE_SECRET_KEY    (obligatoria, empieza con sk_live_ o sk_test_)
-//       RECURRENTE_PUBLIC_KEY    (opcional; cuentas viejas de Recurrente la piden además de la secreta)
-//       RECURRENTE_WEBHOOK_SECRET(opcional pero recomendada; empieza con whsec_)
-//       SUPABASE_SERVICE_KEY     (la misma que ya usa /api/galeria)
-//       WIX_API_KEY              (la misma que ya usa /api/galeria para los correos de PetMi)
-
-import crypto from 'crypto';
-
-export const config = { api: { bodyParser: false } };   // el webhook necesita el cuerpo tal cual llega para revisar la firma
-
-const VERSION = '2026-12-04';   // al volver de Recurrente, primero los cobros sin confirmar (varias mascotas)
-const SUPABASE_URL = 'https://ilcreewilnkchvozicyp.supabase.co';
-// Llave PÚBLICA (anon) de Supabase: es la misma que va en todas las páginas, no es un secreto.
-const SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlsY3JlZXdpbG5rY2h2b3ppY3lwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwMDU3NTIsImV4cCI6MjA5MzU4MTc1Mn0.X5QoGsMIKU0oWd0q0qvKYxlbb1tZfMvttBxOwL0BCoM';
-const RECURRENTE = 'https://app.recurrente.com/api';
-const ORIGEN = (process.env.TRIBBI_ORIGEN || 'https://app.revistapetmi.com').replace(/\/+$/, '');
-
-const limpio = v => String(process.env[v] || '').trim().replace(/^["'`]+|["'`]+$/g, '').trim();
-const SERVICE = () => limpio('SUPABASE_SERVICE_KEY');
-const SK = () => limpio('RECURRENTE_SECRET_KEY');
-const PK = () => limpio('RECURRENTE_PUBLIC_KEY');
-const WHSEC = () => limpio('RECURRENTE_WEBHOOK_SECRET');
-
-// ── Utilidades ──────────────────────────────────────────────────────────────
-function leerCuerpo(req) {
-  return new Promise(resolve => {
-    if (typeof req.body === 'string') return resolve(req.body);
-    if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return resolve(JSON.stringify(req.body));
-    const partes = [];
-    req.on('data', c => partes.push(c));
-    req.on('end', () => resolve(Buffer.concat(partes).toString('utf8')));
-    req.on('error', () => resolve(''));
-  });
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<base href="/tribbi/">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#D7263D">
+<title>Amigo secreto PetMi 2026</title>
+<meta name="description" content="Intercambio navideño de la comunidad PetMi: inscríbete, deja tus ideas de regalo y descubre a tu amigo secreto.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#FFF6EA; --ink:#1E3A2F; --muted:#5E7468; --card:#FFFFFF; --line:#EBDCC7;
+  --red:#D7263D; --red-dark:#9E1528; --pine:#1F8A5B; --gold:#F2B33D; --soft:#FCEBD3;
+  --miss:#FDE3E5; --ok:#DDF3E6;
+  color-scheme:light; box-sizing:border-box;
+  padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
 }
-const json = (res, status, obj) => { res.setHeader('Cache-Control', 'no-store'); return res.status(status).json(obj); };
-
-async function rpc(fn, args) {
-  const r = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', apikey: SERVICE(), Authorization: 'Bearer ' + SERVICE() },
-    body: JSON.stringify(args || {})
-  });
-  let d = null; try { d = await r.json(); } catch (e) {}
-  if (!r.ok) throw new Error('Supabase ' + fn + ' ' + r.status + ' ' + JSON.stringify(d).slice(0, 200));
-  return d;
-}
-
-async function usuarioDeToken(token) {
-  if (!token) return null;
-  const r = await fetch(SUPABASE_URL + '/auth/v1/user', { headers: { apikey: SUPABASE_ANON, Authorization: 'Bearer ' + token } });
-  if (!r.ok) return null;
-  const u = await r.json().catch(() => null);
-  return u && u.id ? u : null;
-}
-
-// ── Correos con Wix (igual que /api/galeria: Email Transmissions, remitente ya verificado) ──
-const WIX_SITE_ID = '25b3d584-29fb-4861-b757-d9640d37c01f';
-// Remitente: debe estar VERIFICADO en Wix (si no, Wix responde 428 "Unverified sender email" y no sale nada).
-// Hoy: revistapetmi@gmail.com. Cuando info@revistapetmi.com esté verificada en Wix, pon en Vercel la variable
-// WIX_SENDER_EMAIL = info@revistapetmi.com (Production) y vuelve a publicar: no hay que tocar este archivo.
-const WIX_SENDER_NAME = 'PetMi';
-const WIX_SENDER_EMAIL = (limpio('WIX_SENDER_EMAIL') || 'revistapetmi@gmail.com').toLowerCase();
-const WIX = () => limpio('WIX_API_KEY').replace(/^Bearer\s+/i, '').trim();
-async function enviarPorWix(email, asunto, html) {
-  if (!WIX()) return { ok: false, error: 'WIX_API_KEY no configurada' };
-  try {
-    const r = await fetch('https://www.wixapis.com/email-transmissions/v1/email-transmissions/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: WIX(), 'wix-site-id': WIX_SITE_ID },
-      body: JSON.stringify({
-        emailTransmission: { emailSubject: asunto, emailHtmlContent: html, senderName: WIX_SENDER_NAME, senderEmailAddress: WIX_SENDER_EMAIL,
-          toRecipients: [{ emailAddress: email }], type: 'TRANSACTIONAL' },
-        idempotencyKey: crypto.randomUUID()
-      })
-    });
-    if (!r.ok) { const t = await r.text().catch(() => ''); console.error('aviso sorteo -> Wix', r.status, t.slice(0, 200)); return { ok: false, error: 'Wix ' + r.status }; }
-    return { ok: true };
-  } catch (e) { console.error('aviso sorteo -> Wix error', e.message); return { ok: false, error: 'Wix: conexión' }; }
-}
-const escH = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-function htmlAvisoSorteo(nombre, edicion, link) {
-  return '<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;background:#FDF6EA">'
-    + '<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:16px">'
-    + '<div style="background:#1F6B4F;padding:26px;text-align:center;border-radius:16px 16px 0 0">'
-    + '<div style="display:inline-block;background:#fff;border-radius:12px;padding:8px 18px"><img src="https://app.revistapetmi.com/logopetmi.png" alt="PetMi" style="height:36px;width:auto;display:block"></div>'
-    + '<div style="font-size:34px;margin-top:12px">&#127873;</div></div>'
-    + '<div style="background:#fff;padding:28px;border:1px solid #eee;text-align:center">'
-    + '<h2 style="color:#D7263D;margin:0 0 10px">&iexcl;Ya se hizo el sorteo!</h2>'
-    + '<p style="color:#444;line-height:1.7;font-size:15px;margin:0 0 6px">Hola' + (nombre ? ' ' + escH(nombre) : '') + ', ya puedes descubrir a qui&eacute;n le regalas en <b>' + escH(edicion) + '</b>.</p>'
-    + '<p style="color:#666;line-height:1.6;font-size:14px;margin:0 0 20px">Entra con tu correo, raspa tu tarjeta y mira las ideas de regalo de tu amigo secreto y su mascota.</p>'
-    + '<a href="' + escH(link) + '" style="background:#D7263D;color:#fff;padding:14px 30px;border-radius:24px;text-decoration:none;font-weight:900;font-size:15px;display:inline-block">Descubrir a mi amigo secreto &rarr;</a>'
-    + '<p style="color:#999;font-size:12px;margin:22px 0 0">Shh&hellip; no le cuentes a nadie. &#129323;</p>'
-    + '</div>'
-    + '<div style="background:#F5C842;padding:12px;text-align:center;border-radius:0 0 16px 16px"><p style="margin:0;font-size:12px;color:#555">Amigo secreto PetMi &#128062; &middot; PetMi Guatemala</p></div>'
-    + '</div></body></html>';
-}
-
-function cabecerasRecurrente() {
-  const h = { 'Content-Type': 'application/json', 'X-SECRET-KEY': SK() };
-  if (PK()) h['X-PUBLIC-KEY'] = PK();
-  return h;
-}
-async function checkoutRecurrente(id) {
-  if (!/^ch_[A-Za-z0-9]+$/.test(id || '')) return null;
-  const r = await fetch(RECURRENTE + '/checkouts/' + encodeURIComponent(id), { headers: cabecerasRecurrente() });
-  if (!r.ok) { console.error('Recurrente GET checkout', id, r.status); return null; }
-  return r.json().catch(() => null);
-}
-
-// Revisa un cobro en Recurrente y, si está pagado, lo marca en Supabase. Devuelve el resultado o null si aún no está pagado.
-async function confirmarSiPagado(checkoutId) {
-  const ch = await checkoutRecurrente(checkoutId);
-  if (!ch || ch.status !== 'paid') return null;
-  const monto = Number(ch.total_in_cents) / 100;
-  if (!(monto > 0)) return null;
-  const datos = { checkout_id: ch.id, pago_id: ch.payment && ch.payment.id || null, moneda: ch.currency || null, live_mode: ch.live_mode };
-  const r = await rpc('tribbi_cobro_cerrar', { p_checkout: ch.id, p_monto_pagado: monto, p_datos: datos });
-  if (!r || r.ok === false) console.error('tribbi_cobro_cerrar', ch.id, JSON.stringify(r));
-  return r;
-}
-
-function paginaDe(tipo, slug, estado) {
-  const base = tipo === 'bookpal' ? ORIGEN + '/tribbi/bookpal.html?' : ORIGEN + '/tribbi/tribbi.html?e=' + encodeURIComponent(slug || '') + '&';
-  return base + (tipo === 'donacion' ? 'dona=' : 'pago=') + estado;
-}
-
-// Firma de los webhooks (Svix / Standard Webhooks): HMAC-SHA256 de "id.timestamp.cuerpo" con el secreto whsec_...
-function firmaValida(req, cuerpo) {
-  const secreto = WHSEC();
-  if (!secreto) return true;   // sin secreto configurado no se puede revisar; igual nada se confirma sin preguntarle a Recurrente
-  const id = req.headers['svix-id'] || req.headers['webhook-id'];
-  const ts = req.headers['svix-timestamp'] || req.headers['webhook-timestamp'];
-  const firmas = String(req.headers['svix-signature'] || req.headers['webhook-signature'] || '');
-  if (!id || !ts || !firmas) return false;
-  if (Math.abs(Date.now() / 1000 - Number(ts)) > 600) return false;   // más de 10 minutos de diferencia: se descarta
-  let llave;
-  try { llave = Buffer.from(secreto.replace(/^whsec_/, ''), 'base64'); } catch (e) { return false; }
-  const esperada = crypto.createHmac('sha256', llave).update(`${id}.${ts}.${cuerpo}`).digest();
-  return firmas.split(' ').some(f => {
-    const [ver, sig] = f.split(',');
-    if (ver !== 'v1' || !sig) return false;
-    const b = Buffer.from(sig, 'base64');
-    return b.length === esperada.length && crypto.timingSafeEqual(b, esperada);
-  });
-}
-
-// ── Handler ─────────────────────────────────────────────────────────────────
-export default async function handler(req, res) {
-  const accion = String((req.query && req.query.accion) || '');
-  try {
-    // 1. Regreso desde Recurrente después de pagar
-    if (req.method === 'GET' && accion === 'volver') {
-      const ref = String(req.query.r || '');
-      if (!/^[0-9a-f-]{36}$/i.test(ref)) { res.writeHead(302, { Location: ORIGEN + '/tribbi/' }); return res.end(); }
-      const t = String(req.query.t || '');   // tipo de cobro: la donación usa la misma inscripción que el envío de quien recibe
-      const cobros = await rpc('tribbi_cobros_de_ref', { p_ref: ref });
-      let tipo = /^(intercambio|bookpal|donacion)$/.test(t) ? t : 'intercambio', slug = '', estado = 'pendiente';
-      // Primero los cobros que faltan por confirmar: si la persona pagó antes y ahora paga el envío de otra mascota,
-      // el cobro viejo (ya confirmado) no debe tapar al nuevo.
-      const lista = (Array.isArray(cobros) ? cobros : []).filter(c => !t || c.tipo === t)
-        .sort((x, y) => (x.confirmado_en ? 1 : 0) - (y.confirmado_en ? 1 : 0));
-      for (const c of lista) {
-        tipo = c.tipo; slug = c.slug || slug;
-        if (c.confirmado_en) { estado = c.resultado && c.resultado.ok === false ? 'revisar' : 'ok'; break; }
-        const r = await confirmarSiPagado(c.checkout_id);
-        if (r) { estado = r.ok === false ? 'revisar' : 'ok'; break; }
-      }
-      res.writeHead(302, { Location: paginaDe(tipo, slug, estado) });
-      return res.end();
-    }
-
-    // 2. Aviso de Recurrente (webhook)
-    if (req.method === 'POST' && accion === 'webhook') {
-      const cuerpo = await leerCuerpo(req);
-      if (!firmaValida(req, cuerpo)) return json(res, 401, { ok: false, error: 'firma' });
-      // El aviso solo sirve para saber QUÉ cobro revisar: se busca cualquier id de cobro (ch_...) y se le pregunta a Recurrente.
-      const ids = [...new Set(String(cuerpo).match(/\bch_[A-Za-z0-9]+\b/g) || [])].slice(0, 5);
-      for (const id of ids) {
-        const c = await rpc('tribbi_cobro_de', { p_checkout: id });
-        if (c && c.checkout_id) await confirmarSiPagado(id);
-      }
-      return json(res, 200, { ok: true });
-    }
-
-    // 3. Aviso por correo del sorteo (solo quien administra el intercambio en el panel de PetMi)
-    if (req.method === 'POST' && accion === 'aviso_sorteo') {
-      if (!SERVICE() || !WIX()) return json(res, 503, { ok: false, mensaje: 'Faltan variables en Vercel: ' + [!SERVICE() && 'SUPABASE_SERVICE_KEY', !WIX() && 'WIX_API_KEY'].filter(Boolean).join(', ') });
-      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-      let b = {}; try { b = JSON.parse(await leerCuerpo(req) || '{}') || {}; } catch (e) { b = {}; }
-      const slug = String(b.slug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 60);
-      if (!token || !slug) return json(res, 400, { ok: false, mensaje: 'Falta el intercambio o la sesión.' });
-      // ¿Administra este intercambio? Se pregunta con SU sesión, con la misma revisión que usa el panel
-      const ra = await fetch(SUPABASE_URL + '/rest/v1/rpc/tribbi_admin_resumen', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON, Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ p_slug: slug })
-      });
-      const adm = await ra.json().catch(() => null);
-      if (!ra.ok || !adm || adm.ok === false) return json(res, 403, { ok: false, mensaje: 'Solo quien administra este intercambio puede mandar el aviso.' });
-      const p = await rpc('tribbi_aviso_sorteo_pendientes', { p_slug: slug, p_limite: 20 });
-      const lista = (p && Array.isArray(p.lista)) ? p.lista : [];
-      const edicion = (p && p.edicion && p.edicion.nombre) || 'el amigo secreto';
-      const link = ORIGEN + '/tribbi/tribbi.html?e=' + encodeURIComponent(slug);
-      const listos = [], fallidos = [];
-      for (let k = 0; k < lista.length; k += 4) {   // de 4 en 4 para no pasar el tiempo límite de Vercel
-        const tanda = lista.slice(k, k + 4);
-        const r = await Promise.all(tanda.map(x => enviarPorWix(x.email, '🎁 ¡Ya se hizo el sorteo de ' + edicion + '!', htmlAvisoSorteo(x.nombre, edicion, link))));
-        r.forEach((x, j) => (x.ok ? listos : fallidos).push(tanda[j]));
-      }
-      if (listos.length) await rpc('tribbi_aviso_sorteo_marcar', { p_ids: listos.map(x => x.id) });
-      const quedan = Math.max(0, Number((p && p.quedan) || 0) - listos.length);
-      return json(res, 200, { ok: true, enviados: listos.length, fallidos: fallidos.map(x => x.email), quedan });
-    }
-
-    // 4. Abrir un cobro nuevo
-    if (req.method === 'POST') {
-      if (!SK() || !SERVICE()) {
-        console.error('Faltan variables en Vercel:', !SK() ? 'RECURRENTE_SECRET_KEY' : '', !SERVICE() ? 'SUPABASE_SERVICE_KEY' : '');
-        return json(res, 503, { ok: false, mensaje: 'El pago en línea todavía no está activado. Tu lugar quedó guardado: vuelve pronto para pagar.' });
-      }
-      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-      const user = await usuarioDeToken(token);
-      if (!user) return json(res, 401, { ok: false, mensaje: 'Tu sesión venció. Vuelve a entrar.' });
-      let b = {}; try { b = JSON.parse(await leerCuerpo(req) || '{}') || {}; } catch (e) { b = {}; }
-      const esBookpal = /bookpal|^bp$/i.test(String(b.tipo || b.programa || '')) || !!b.participacion_id || !!b.participacion;
-      const esDonacion = /^donaci[oó]n$/i.test(String(b.tipo || ''));
-      const clave = esDonacion ? String(b.slug || b.edicion || b.e || '').slice(0, 80)
-        : String(b.inscripcion_id || b.inscripcion || b.id || b.codigo || b.slug || b.edicion || b.e || '').slice(0, 80);
-      const p = await rpc('tribbi_cobro_preparar', { p_user: user.id, p_tipo: esBookpal ? 'bookpal' : esDonacion ? 'donacion' : 'intercambio', p_clave: clave || null });
-      if (!p || p.ok === false) return json(res, 409, { ok: false, mensaje: (p && p.mensaje) || 'No se pudo preparar el pago.' });
-      const centavos = Math.round(Number(p.monto_q) * 100);
-      if (!(centavos >= 500)) return json(res, 409, { ok: false, mensaje: p.tipo === 'donacion' ? 'Este intercambio no tiene monto de donación.' : 'El envío de este intercambio no tiene costo: no hay nada que pagar.' });
-
-      const rc = await fetch(RECURRENTE + '/checkouts', {
-        method: 'POST',
-        headers: cabecerasRecurrente(),
-        body: JSON.stringify({
-          items: [{ name: String(p.nombre || 'Envío Tribbi').slice(0, 120), amount_in_cents: centavos, currency: 'GTQ', quantity: 1 }],
-          success_url: ORIGEN + '/api/tribbi-pago?accion=volver&r=' + p.ref_id + '&t=' + encodeURIComponent(p.tipo),
-          cancel_url: paginaDe(p.tipo, p.slug, 'cancelado'),
-          metadata: 'tribbi:' + p.tipo + ':' + p.ref_id
-        })
-      });
-      const ch = await rc.json().catch(() => null);
-      if (!rc.ok || !ch || !ch.id || !ch.checkout_url) {
-        console.error('Recurrente crear checkout', rc.status, JSON.stringify(ch).slice(0, 300));
-        return json(res, 502, { ok: false, mensaje: 'No se pudo abrir el pago. Intenta de nuevo en un momento.' });
-      }
-      await rpc('tribbi_cobro_guardar', { p_checkout: ch.id, p_tipo: p.tipo, p_ref: p.ref_id, p_user: user.id, p_monto: p.monto_q, p_slug: p.slug || null });
-      return json(res, 200, { ok: true, url: ch.checkout_url });
-    }
-
-    return json(res, 200, { ok: true, servicio: 'tribbi-pago', version: VERSION,
-      recurrente: !!SK(), webhook_firma: !!WHSEC(), supabase: !!SERVICE(), correos_wix: !!WIX(), remitente: WIX_SENDER_EMAIL });
-  } catch (e) {
-    console.error('tribbi-pago', accion, e && e.message);
-    if (req.method === 'GET' && accion === 'volver') { res.writeHead(302, { Location: ORIGEN + '/tribbi/' }); return res.end(); }
-    // Aviso del sorteo: solo llega aquí quien ya pasó la revisión de administración, así que se le muestra el motivo para poder arreglarlo
-    if (accion === 'aviso_sorteo') {
-      const m = String((e && e.message) || '');
-      const falta = /404|PGRST202|Could not find the function/i.test(m) ? ' Falta correr 20_aviso_sorteo.sql (y antes 16_donaciones.sql) en Supabase.' : '';
-      return json(res, 500, { ok: false, mensaje: 'No se pudo mandar el aviso.' + falta + ' Detalle: ' + m.slice(0, 220) });
-    }
-    return json(res, 500, { ok: false, mensaje: 'Algo salió mal con el pago. Intenta de nuevo.' });
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#0F2A20; --ink:#FFF3E2; --muted:#A9C3B5; --card:#16382B; --line:#265541;
+    --red:#F0384F; --red-dark:#8E1022; --pine:#5CC48E; --gold:#FFC857; --soft:#1B4434;
+    --miss:#4A2028; --ok:#1D4A35; color-scheme:dark;
   }
 }
+:root[data-theme="dark"]{
+  --bg:#0F2A20; --ink:#FFF3E2; --muted:#A9C3B5; --card:#16382B; --line:#265541;
+  --red:#F0384F; --red-dark:#8E1022; --pine:#5CC48E; --gold:#FFC857; --soft:#1B4434;
+  --miss:#4A2028; --ok:#1D4A35; color-scheme:dark;
+}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Fredoka","Trebuchet MS",system-ui,sans-serif;font-size:17px;line-height:1.5}
+button,input,textarea{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px;border-radius:8px}
+[hidden]{display:none!important}
+a{color:var(--pine);font-weight:600}
+
+.lights{display:flex;justify-content:space-between;padding:0 4%;height:40px;position:relative;overflow:hidden}
+.lights::before{content:"";position:absolute;left:0;right:0;top:-30px;height:44px;border-bottom:2px solid var(--muted);border-radius:0 0 50% 50%/0 0 100% 100%;opacity:.5}
+.bulb{width:12px;height:18px;border-radius:50% 50% 50% 50%/60% 60% 40% 40%;margin-top:14px;position:relative;background:var(--c);box-shadow:0 0 12px var(--c);animation:twinkle 2.4s infinite;animation-delay:var(--d)}
+.bulb:nth-child(odd){margin-top:9px}
+.bulb::before{content:"";position:absolute;top:-5px;left:3px;width:6px;height:6px;border-radius:2px;background:var(--muted)}
+@keyframes twinkle{50%{opacity:.45;box-shadow:none}}
+
+.wrap{max-width:960px;margin:0 auto;padding:0 20px}
+.narrow{max-width:620px;margin:0 auto;padding:0 20px 48px}
+
+.hero{display:grid;grid-template-columns:1fr auto;gap:12px 28px;align-items:center;padding-top:14px}
+.hero h1{font-size:clamp(2.4rem,8.5vw,4.2rem);line-height:.95;margin:0;font-weight:700;letter-spacing:-.02em;color:var(--red)}
+.hero h1 small{display:block;font-size:.4em;color:var(--pine);font-weight:600;letter-spacing:0;margin-top:.45em}
+.hero .lead{margin:14px 0 0;max-width:46ch;color:var(--muted);font-size:1.05rem}
+.pup{width:170px;height:auto}
+@media (max-width:620px){.hero{grid-template-columns:1fr}.pup{order:-1;width:110px}}
+.facts{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+.chip{font-size:.92rem;padding:4px 12px;border-radius:999px;background:var(--soft);white-space:nowrap;font-weight:500}
+.chip.ok{background:var(--ok);color:var(--pine)}
+.cta{margin-top:24px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+
+.how{background:var(--card);border:2px solid var(--line);border-radius:22px;padding:18px 20px;margin-top:30px;position:relative;overflow:hidden}
+.how::before{content:"";position:absolute;inset:0 0 auto;height:10px;background:repeating-linear-gradient(-45deg,var(--red) 0 10px,transparent 10px 20px)}
+.how h2{margin:6px 0 10px;font-size:1.35rem}
+.how ol{margin:0;padding-left:1.4em}
+.how li{margin-bottom:8px;padding-left:4px}
+.how li::marker{color:var(--red);font-weight:700}
+.how li span{display:block;color:var(--muted);font-size:.93rem}
+
+.big-btn{border:0;cursor:pointer;background:var(--red);color:#fff;font-weight:700;font-size:1.2rem;padding:13px 30px;border-radius:999px;box-shadow:0 6px 0 var(--red-dark);transition:transform .08s,box-shadow .08s}
+.big-btn:active{transform:translateY(4px);box-shadow:0 2px 0 var(--red-dark)}
+.big-btn:disabled,.small-btn:disabled{opacity:.5;cursor:not-allowed}
+.small-btn{border:0;cursor:pointer;background:var(--red);color:#fff;font-weight:600;padding:10px 20px;border-radius:999px;box-shadow:0 4px 0 var(--red-dark)}
+.small-btn.alt{background:#1F8A5B;box-shadow:0 4px 0 #13583A}   /* verde fijo: en modo oscuro var(--pine) es claro y la letra blanca no se lee */
+.small-btn:active{transform:translateY(3px);box-shadow:0 1px 0 var(--red-dark)}
+.link-btn{border:0;background:none;color:var(--pine);font-weight:600;cursor:pointer;padding:6px;border-radius:8px}
+.icon-btn{border:0;background:none;width:34px;height:34px;border-radius:50%;cursor:pointer;color:var(--muted);font-size:1.3rem;line-height:1;flex:none}
+.icon-btn:hover{background:var(--soft);color:var(--red)}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:10px 0 0 -6px;flex-wrap:wrap}
+
+.box{max-width:460px;margin:24px auto 0;background:var(--card);border:3px solid var(--red);border-radius:24px;padding:24px}
+.box h1{margin:0;color:var(--red);font-size:2rem;line-height:1.05;text-align:center}
+.box > p{color:var(--muted);margin:8px 0 18px;text-align:center}
+label{display:block;font-weight:500;margin:14px 0 4px}
+label small{color:var(--muted);font-weight:400}
+.field{width:100%;padding:12px 14px;border-radius:14px;border:2px solid var(--line);background:var(--bg)}
+.field:focus{border-color:var(--pine);outline:none}
+textarea.field{resize:vertical;min-height:84px}
+.code{text-align:center;font-size:1.6rem;letter-spacing:.4em}
+.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0 0;font-weight:400}
+.check input{width:20px;height:20px;margin-top:3px;flex:none;accent-color:var(--pine)}
+.err{color:var(--red);min-height:1.5em;margin:10px 0;font-weight:500}
+.center{text-align:center}
+.tiny{font-size:.9rem;color:var(--muted)}
+
+.me h1{font-size:clamp(2.1rem,8vw,3.2rem);color:var(--red);margin:6px 0 0;line-height:1}
+.hint{color:var(--muted);margin:8px 0 20px}
+.status{background:var(--card);border:2px solid var(--line);border-radius:20px;padding:18px 20px;margin-top:18px}
+.status h2{margin:0 0 6px;font-size:1.3rem}
+.status p{margin:0 0 10px}
+.status.go{border-color:var(--pine)}
+.status.warn{border-color:var(--red);background:var(--miss)}
+.tag{display:inline-block;font-weight:700;font-size:1.3rem;letter-spacing:.06em;background:var(--soft);border:2px dashed var(--gold);border-radius:12px;padding:4px 14px;margin:2px 0 8px}
+.steps{list-style:none;padding:0;margin:8px 0 0}
+.steps li{display:flex;gap:10px;align-items:baseline;padding:4px 0}
+.steps li b{flex:none;width:1.4em;text-align:center}
+.steps li.done{color:var(--pine)}
+.steps.empaque li{padding:8px 0;align-items:flex-start}
+.steps.empaque li b{font-size:1.05rem}
+.steps.empaque .tag{margin:6px 0 0}
+
+.card-tag{background:var(--card);border:3px solid var(--red);border-radius:22px;padding:22px 22px 24px;text-align:center;box-shadow:0 8px 0 var(--soft);margin-top:18px}
+.card-tag .lbl{font-weight:500;color:var(--muted);margin:0 0 10px}
+.scratch{position:relative;border-radius:16px;overflow:hidden;min-height:124px;display:grid;place-items:center;background:var(--soft)}
+.scratch .secret{font-size:clamp(2rem,8vw,2.8rem);font-weight:700;color:var(--pine);padding:18px 12px;line-height:1.1;overflow-wrap:anywhere}
+.scratch canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab;transition:opacity .6s}
+.scratch canvas.gone{opacity:0;pointer-events:none}
+
+.me section{margin-top:30px}
+.me h2.sec{font-size:1.35rem;margin:0}
+.wishes{list-style:none;padding:0;margin:12px 0 0}
+.wishes li{display:flex;align-items:center;gap:10px;background:var(--card);border:2px solid var(--line);border-radius:14px;padding:8px 8px 8px 14px;margin-bottom:8px;min-height:50px}
+.wishes li::before{content:"🎁";flex:none}
+.wishes li span{flex:1;overflow-wrap:anywhere}
+.empty{color:var(--muted);background:var(--soft);border-radius:14px;padding:12px 14px;margin:12px 0 0}
+.wish-form{display:flex;gap:8px;margin-top:12px}
+.wish-form input{flex:1;min-width:0}
+
+details.rules{margin-top:14px;background:var(--soft);border-radius:14px;padding:10px 14px}
+details.rules summary{cursor:pointer;font-weight:600}
+details.rules ol{padding-left:1.3em;margin:10px 0 4px;font-size:.95rem}
+details.rules li{margin-bottom:6px}
+
+.confetti{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:20}
+.confetti i{position:absolute;top:-20px;width:10px;height:14px;border-radius:2px;animation:fall 1.8s ease-in forwards}
+@keyframes fall{to{transform:translateY(105vh) rotate(540deg)}}
+
+/* Panel de PetMi */
+.admin-bar{background:var(--ink);color:var(--bg);padding:10px 20px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.admin-bar button{border:0;background:var(--bg);color:var(--ink);border-radius:999px;padding:6px 14px;font-weight:600;cursor:pointer}
+.admin section{margin-top:30px}
+.admin h2{font-size:1.45rem;margin:0 0 4px}
+.admin .lead{color:var(--muted);margin:0 0 14px;max-width:62ch}
+.nums{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));border:2px solid var(--line);border-radius:18px;overflow:hidden;background:var(--card)}
+.nums div{padding:12px 16px;border-right:1px dashed var(--line);border-bottom:1px dashed var(--line)}
+.nums b{display:block;font-size:2rem;line-height:1.1;color:var(--pine)}
+.nums span{font-size:.9rem;color:var(--muted)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.row .field{max-width:220px;text-transform:uppercase;letter-spacing:.06em}
+.scroll{overflow-x:auto;margin-top:12px;border:2px solid var(--line);border-radius:14px;background:var(--card)}
+table{border-collapse:collapse;width:100%;font-size:.95rem}
+th,td{padding:8px 12px;text-align:left;border-top:1px dashed var(--line);vertical-align:top}
+th{border-top:0;color:var(--muted);font-weight:500;white-space:nowrap}
+td.nw{white-space:nowrap}
+.msg{min-height:1.5em;margin:8px 0 0;color:var(--muted)}
+.msg.bad{color:var(--red);font-weight:500}
+
+/* Logo de Tribbi en el pie ("Powered by"), igual que en la portada de Tribbi */
+:root{--tb-logo:#0F9E90}
+@media (prefers-color-scheme:dark){:root{--tb-logo:#36D6C4}}
+.powered{display:inline-flex;align-items:center;gap:8px;color:var(--muted);text-decoration:none;font-size:.9rem}
+.powered:hover .tb-logo{opacity:.85}
+.tb-logo{font-family:"Fredoka","Trebuchet MS",sans-serif;font-weight:700;line-height:1;letter-spacing:0;color:var(--tb-logo);white-space:nowrap;display:inline-block;padding:.08em .3em 0 0;font-size:24px}
+.tb-logo .i{position:relative;display:inline-block;z-index:0}
+.tb-logo .i .c{position:absolute;z-index:-1;width:.181em;height:.181em;overflow:visible}
+.tb-logo .i .c.p{z-index:1}
+.tb-logo .i .c path{stroke:var(--bg);stroke-width:40px;paint-order:stroke}
+.tb-logo .i .c.p path{fill:var(--tb-logo)}
+footer{max-width:960px;margin:40px auto 0;padding:18px 20px 36px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;color:var(--muted);font-size:.95rem;border-top:2px dashed var(--line)}
+
+/* Pasos de la inscripción */
+.paso{font-size:.85rem;font-weight:600;color:var(--pine);text-transform:uppercase;letter-spacing:.06em;margin:0 0 2px}
+.box .paso{text-align:center}
+.status hr{border:0;border-top:2px dashed var(--line);margin:16px 0}
+.barra{display:flex;gap:6px;margin:0 0 12px}
+.barra i{flex:1;height:6px;border-radius:99px;background:var(--line)}
+.barra i.on{background:var(--pine)}
+.nav-pasos{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:18px;flex-wrap:wrap}
+.resumen{list-style:none;padding:0;margin:10px 0 0}
+.resumen li{background:var(--soft);border-radius:14px;padding:10px 14px;margin-bottom:8px}
+.resumen small{display:block;color:var(--muted)}
+.ayuda{background:var(--card);border:2px dashed var(--line);border-radius:20px;padding:16px 18px;margin-top:22px}
+.ayuda h2{margin:0 0 4px;font-size:1.15rem}
+.ayuda p{margin:0 0 10px;color:var(--muted)}
+.wa-btn{display:inline-flex;align-items:center;gap:8px;background:#1F8A5B;color:#fff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:999px;box-shadow:0 4px 0 #13583A}
+.status #pagoMsg{margin-top:12px}
+.compro{background:var(--card);border:2px solid var(--line);border-radius:16px;padding:12px 14px;margin-top:12px}
+.compro b{display:block}
+.compro .fila{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.compro img{max-width:110px;max-height:110px;border-radius:10px;border:2px solid var(--line);display:block;margin-top:8px}
+.dona{background:var(--card);border:2px solid var(--pine);border-radius:18px;padding:14px 16px;margin-top:14px}
+.dona h3{margin:0 0 4px;font-size:1.1rem}
+.dona p{margin:0 0 8px}
+.dona .opc{display:flex;gap:10px;align-items:center;margin:8px 0 0;font-weight:500}
+.dona .opc input[type=radio]{width:20px;height:20px;accent-color:var(--pine);flex:none;margin:0}
+.dona .fila{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+.dona-fila{flex-wrap:wrap}
+.dona-fila select.field{flex:1;min-width:170px;width:auto;margin:0;text-transform:none;letter-spacing:0}
+.masc-mas{grid-column:1/-1;background:var(--soft);border-radius:16px;padding:0 14px}
+.masc-mas>summary{cursor:pointer;list-style:none;padding:12px 24px 12px 0;position:relative;font-weight:700;display:flex;flex-direction:column;gap:2px}
+.masc-mas>summary small{font-weight:400;font-size:.88rem;color:var(--muted)}
+.masc-mas>summary::-webkit-details-marker{display:none}
+.masc-mas>summary::after{content:'▾';position:absolute;right:2px;top:12px;transition:transform .2s}
+.masc-mas[open]>summary::after{transform:rotate(180deg)}
+.masc-mas .pregunta,.masc-mas .curioso{background:var(--card);margin-bottom:10px}
+#donaSlot{grid-column:1/-1}
+#donaSlot .dona{margin-top:0}
+.dona.hecha{background:var(--ok)}
+.cupon{display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:var(--card);border:2px dashed var(--gold);border-radius:20px;padding:16px 18px;margin-top:18px}
+.cupon .ic{font-size:2.2rem;flex:none}
+.cupon .tx{flex:1;min-width:200px}
+.cupon h3{margin:0;font-size:1.15rem}
+.cupon p{margin:2px 0 0;color:var(--muted);font-size:.93rem}
+.cupon .cod{display:inline-block;font-weight:700;font-size:1.3rem;letter-spacing:.08em;background:var(--soft);border-radius:10px;padding:2px 12px;margin:6px 8px 0 0}
+.cupon .acciones{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.entrega{background:var(--card);border:2px solid var(--line);border-radius:20px;padding:16px 18px;margin-top:18px}
+.entrega.falta{border-color:var(--red);background:var(--miss)}
+.entrega.ok{border-color:var(--pine)}
+.entrega h3{margin:0 0 4px;font-size:1.1rem}
+.entrega p{margin:0 0 6px}
+.entrega .fila,.ent-campos .fila{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.ent-campos select.field{text-transform:none}
+.ent-nota{background:var(--soft);border-radius:12px;padding:8px 12px;margin:8px 0 0;font-size:.93rem}
+.envio-chip{display:inline-block;background:var(--soft);border-radius:999px;padding:2px 12px;font-weight:600;margin-top:10px}
+.topbar [data-salir]{display:none}   /* Salir está en el menú */
+.topbar{padding-right:120px}
+.menu-btn{position:fixed;top:10px;right:10px;z-index:60;display:flex;align-items:center;gap:8px;border:2px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-weight:600;border-radius:999px;padding:7px 14px 7px 10px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.12)}
+.menu-btn .av{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--pine);color:#fff;font-size:.9rem}
+.menu-velo{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:70;opacity:0;pointer-events:none;transition:opacity .2s}
+.menu-velo.on{opacity:1;pointer-events:auto}
+.menu-panel{position:fixed;top:0;right:0;bottom:0;width:min(320px,88vw);background:var(--bg);z-index:80;transform:translateX(100%);transition:transform .25s;display:flex;flex-direction:column;padding:16px;box-shadow:-8px 0 30px rgba(0,0,0,.2);overflow-y:auto}
+.menu-panel.on{transform:none}
+.menu-panel .cab{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.menu-panel .cab b{font-size:1.1rem}
+.menu-panel .cerrar{border:0;background:none;font-size:1.8rem;line-height:1;color:var(--ink);cursor:pointer}
+.menu-yo{display:flex;gap:10px;align-items:center;background:var(--soft);border-radius:14px;padding:10px 12px;margin-bottom:10px}
+.menu-yo small{display:block;color:var(--muted);overflow-wrap:anywhere}
+.menu-panel ul{list-style:none;margin:0;padding:0}
+.menu-panel li a,.menu-panel li button{display:flex;gap:12px;align-items:center;width:100%;text-align:left;border:0;background:none;font:inherit;color:var(--ink);text-decoration:none;padding:12px 8px;border-radius:12px;cursor:pointer}
+.menu-panel li a:hover,.menu-panel li button:hover{background:var(--soft)}
+.menu-panel .pie{margin-top:auto;padding-top:14px}
+@media (prefers-reduced-motion:reduce){.menu-panel,.menu-velo{transition:none}}
+.perfil-det{background:var(--card);border:2px solid var(--line);border-radius:20px;margin-top:22px;padding:0 16px}
+.perfil-det>summary{cursor:pointer;list-style:none;display:flex;flex-direction:column;gap:2px;padding:16px 28px 16px 0;position:relative;font-weight:700;font-size:1.15rem}
+.perfil-det>summary::-webkit-details-marker{display:none}
+.perfil-det>summary::after{content:'▾';position:absolute;right:4px;top:16px;transition:transform .2s}
+.perfil-det[open]>summary::after{transform:rotate(180deg)}
+.perfil-det>summary small{font-weight:400;font-size:.9rem;color:var(--muted)}
+#perfilCont{padding-bottom:16px}
+#perfilCont>:first-child{margin-top:0}
+.petz{background:var(--soft);border-radius:14px;padding:10px 14px;margin:8px 0 0}
+.petz b{display:block}
+.status label{margin:12px 0 4px}
+/* Tu mascota en el intercambio */
+.mascotas{display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:10px;margin-top:12px}
+.masc{position:relative;display:flex;flex-direction:column;border:2px solid var(--line);background:var(--card);border-radius:18px;overflow:hidden;text-align:left}
+.masc[aria-pressed="true"]{border-color:var(--pine);box-shadow:0 0 0 2px var(--pine)}
+.masc .elegir{all:unset;cursor:pointer;display:block}
+.masc .elegir:focus-visible{outline:3px solid var(--gold);outline-offset:-3px}
+.masc .ft{display:grid;place-items:center;aspect-ratio:1;background:var(--soft);font-size:3rem}
+.masc .ft img{width:100%;height:100%;object-fit:cover;display:block}
+.masc .nm{display:block;padding:8px 12px 0;font-weight:600;font-size:1.1rem;overflow-wrap:anywhere}
+.masc .sb{display:block;padding:0 12px;color:var(--muted);font-size:.9rem}
+.masc .sel{position:absolute;top:8px;left:8px;background:#1F8A5B;color:#fff;font-weight:700;font-size:.8rem;border-radius:999px;padding:2px 10px}
+.masc .sinfoto{color:var(--red);font-weight:600;font-size:.85rem;padding:2px 12px 0}
+.masc .foto-btn{border:0;background:none;color:var(--pine);font-weight:600;font-size:.92rem;cursor:pointer;padding:8px 12px 12px;text-align:left}
+.masc .foto-btn:disabled{color:var(--muted);cursor:wait}
+.desc{grid-column:1/-1;margin-top:4px}
+.desc label{margin:6px 0 4px}
+.desc .fila{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:6px;flex-wrap:wrap}
+.amigo-masc{display:flex;gap:14px;align-items:center;background:var(--soft);border-radius:18px;padding:12px;margin-top:12px;text-align:left}
+.amigo-masc .ft{width:96px;height:96px;border-radius:14px;overflow:hidden;flex:none;display:grid;place-items:center;background:var(--card);font-size:2.6rem}
+.amigo-masc .ft img{width:100%;height:100%;object-fit:cover}
+.amigo-masc b{display:block;font-size:1.25rem}
+.amigo-masc small{color:var(--muted)}
+.curioso{grid-column:1/-1;background:var(--soft);border-radius:16px;padding:12px 14px;margin-top:4px}
+.curioso b{display:block}
+.curioso p{margin:4px 0 6px;overflow-wrap:anywhere}
+.curioso textarea{min-height:110px}
+.curioso .vacio{color:var(--muted);font-style:italic}
+.pregunta{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:var(--soft);border-radius:16px;padding:10px 14px}
+.pregunta span{font-weight:500}
+.amigo-desc{margin:10px 0 0;font-style:italic;overflow-wrap:anywhere}
+
+@media (prefers-reduced-motion:reduce){.bulb{animation:none}.confetti{display:none}.scratch canvas{transition:none}}
+/* Panel: inscritos sin pagar en rojo, ideas visibles */
+tr.sin-pagar td{background:#FDE3E5;color:#9E1528}
+tr.sin-pagar td:first-child{box-shadow:inset 4px 0 0 #D7263D}
+.est-sp{font-weight:700;color:#D7263D;white-space:nowrap}
+:root[data-theme="dark"] tr.sin-pagar td{background:#4A2028;color:#FFD6DB}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) tr.sin-pagar td{background:#4A2028;color:#FFD6DB}}
+.ideas-adm{margin:0;padding-left:18px;min-width:180px}
+.ideas-adm li{margin:0 0 2px}
+/* Mascota sin PetzID y lista de deseos del paso 2 */
+.man-form{grid-column:1/-1;background:var(--soft);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:6px}
+.man-form label.lb{font-weight:700;font-size:15px;margin-top:6px}
+.man-esp{display:flex;gap:8px;flex-wrap:wrap}
+.man-esp label{display:flex;align-items:center;gap:6px;background:var(--card);border:2px solid var(--line);border-radius:999px;padding:6px 14px;cursor:pointer;font-size:15px}
+.man-esp label:has(input:checked){border-color:var(--pine);background:var(--ok)}
+.man-esp input{accent-color:var(--pine);margin:0}
+.man-foto{display:flex;align-items:center;gap:12px;margin-top:6px}
+.man-foto .ft{width:64px;height:64px;border-radius:14px;background:var(--card);display:grid;place-items:center;font-size:30px;overflow:hidden;flex:none}
+.man-foto .ft img{width:100%;height:100%;object-fit:cover}
+.man-ver{grid-column:1/-1}
+.ideas-pre{margin:14px 0 0;padding:14px;border:2px dashed var(--line);border-radius:16px}
+.ideas-pre h3{margin:0;font-size:17px}
+.ideas-pre .wishes li{min-height:44px}
+/* Pago dentro de la página (checkout embebido de Recurrente) */
+.pago-embed{margin:16px 0 4px;border:2px solid var(--pine);border-radius:18px;background:var(--card);overflow:hidden}
+.pe-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--ok);font-size:15px}
+.pe-head span{color:var(--muted);font-size:13px}
+#peCont{background:#fff}
+#peFrame{display:block;width:100%;height:850px;border:0}
+.pago-embed .msg{margin:8px 14px 0}
+.pe-pie{margin:8px 14px 12px!important}
+/* Varias mascotas por persona */
+.fam-tabs{display:flex;gap:8px;overflow-x:auto;margin:18px 0 0;padding:2px 2px 6px;scrollbar-width:thin}
+.fam-tabs button{flex:none;display:flex;align-items:center;gap:8px;border:2px solid var(--line);background:var(--card);color:inherit;border-radius:999px;padding:4px 14px 4px 4px;font:inherit;font-weight:600;cursor:pointer}
+.fam-tabs button .ft{width:32px;height:32px;border-radius:50%;overflow:hidden;display:grid;place-items:center;background:var(--soft);font-size:1.1rem;flex:none}
+.fam-tabs button .ft img{width:100%;height:100%;object-fit:cover;display:block}
+.fam-tabs button[aria-selected="true"]{border-color:var(--pine);box-shadow:0 0 0 2px var(--pine)}
+.fam-tabs button small{font-weight:500;color:var(--red);font-size:.8rem}
+.fam-codigos{list-style:none;padding:0;margin:4px 0 10px;display:grid;gap:6px}
+.fam-codigos li{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.fam-codigos .tag{margin:0;font-size:1.05rem}
+.masc-extra{margin-top:14px;border-top:2px dashed var(--line);padding-top:12px}
+.masc-extra .chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 0}
+.masc-extra .chips span{display:inline-flex;align-items:center;gap:6px;background:var(--soft);border-radius:999px;padding:4px 6px 4px 12px;font-weight:600}
+.masc-extra .chips button{border:0;background:none;cursor:pointer;font-size:1.15rem;line-height:1;color:var(--muted);padding:0 4px}
+.extra-fila{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.extra-fila .field{flex:1;min-width:140px;margin:0}
+.extra-fila select.field{flex:0 0 auto;width:auto;min-width:0}
+.nueva-masc{margin-top:14px;background:var(--soft);border-radius:16px;padding:12px 14px}
+.nueva-masc h3{margin:0 0 4px;font-size:1.1rem}
+</style>
+</head>
+<body>
+<button class="menu-btn" id="menuBtn" aria-label="Abrir menú" aria-expanded="false" aria-controls="menuPanel" hidden><span class="av" id="menuAv" aria-hidden="true">☰</span><span>Menú</span></button>
+<div class="menu-velo" id="menuVelo"></div>
+<nav class="menu-panel" id="menuPanel" aria-label="Menú" aria-hidden="true"></nav>
+
+<!-- ====== INICIO (sin sesión) ====== -->
+<div id="inicioView" hidden>
+  <div class="lights" aria-hidden="true"></div>
+  <div class="wrap">
+    <header class="hero">
+      <div>
+        <h1>Amigo secreto PetMi<small>Intercambio navideño de la comunidad 🎄</small></h1>
+        <p class="lead">Inscríbete, deja tus ideas de regalo y descubre a quién le regalas. PetMi se encarga de recoger y entregar todos los regalos.</p>
+        <div class="facts" id="facts1"></div>
+        <div class="cta">
+          <button class="big-btn" id="entrarBtn">Inscribirme</button>
+          <button class="link-btn" id="yaInscritoBtn">Ya estoy inscrito: entrar</button>
+        </div>
+        <p class="msg bad" id="edErr" hidden role="alert"></p>
+      </div>
+      <svg class="pup" viewBox="0 0 200 200" aria-hidden="true">
+        <ellipse cx="52" cy="112" rx="24" ry="40" fill="#8A5A32" transform="rotate(18 52 112)"/>
+        <ellipse cx="148" cy="112" rx="24" ry="40" fill="#8A5A32" transform="rotate(-18 148 112)"/>
+        <circle cx="100" cy="120" r="56" fill="#D9A066"/>
+        <ellipse cx="100" cy="146" rx="32" ry="24" fill="#F3DCC0"/>
+        <circle cx="80" cy="114" r="7" fill="#1E1E1E"/><circle cx="120" cy="114" r="7" fill="#1E1E1E"/>
+        <circle cx="82" cy="111" r="2.2" fill="#fff"/><circle cx="122" cy="111" r="2.2" fill="#fff"/>
+        <ellipse cx="100" cy="136" rx="11" ry="8" fill="#1E1E1E"/>
+        <path d="M90 150 q10 9 20 0" stroke="#1E1E1E" stroke-width="3" fill="none" stroke-linecap="round"/>
+        <path d="M104 156 q6 14 0 18 q-8 -2 -6 -16" fill="#E8546B"/>
+        <circle cx="66" cy="140" r="7" fill="#F2A1A1" opacity=".6"/><circle cx="134" cy="140" r="7" fill="#F2A1A1" opacity=".6"/>
+        <path d="M52 78 Q96 2 156 40 L146 76 Z" fill="#D7263D"/>
+        <rect x="44" y="70" width="114" height="20" rx="10" fill="#fff"/>
+        <circle cx="160" cy="40" r="13" fill="#fff"/>
+      </svg>
+    </header>
+
+    <div class="how">
+      <h2>Cómo funciona</h2>
+      <ol id="pasos"></ol>
+    </div>
+  </div>
+  <footer><span>Una iniciativa de PetMi 🐾</span><a id="waPie" target="_blank" rel="noopener" hidden>Contactar a PetMi</a><button class="link-btn" id="adminLink">Panel de PetMi</button></footer>
+</div>
+
+<!-- ====== ENTRAR CON CÓDIGO POR CORREO ====== -->
+<div id="loginView" hidden>
+  <div class="lights" aria-hidden="true"></div>
+  <div class="narrow">
+    <div class="topbar"><button class="link-btn" data-go="inicio">← Volver</button></div>
+    <form class="box" id="emailForm" autocomplete="on">
+      <div class="barra" id="barraCorreo"><i class="on"></i><i></i><i></i><i></i></div>
+      <p class="paso" id="pasoCorreo">Paso 1 de 4 · Tu correo</p>
+      <h1>Entra con tu correo</h1>
+      <p>Te enviamos un código para confirmar que el correo es tuyo. No necesitas contraseña. Si ya tienes PetzID, usa el mismo correo.</p>
+      <label for="emailIn">Correo electrónico</label>
+      <input class="field" id="emailIn" type="email" autocomplete="email" required maxlength="120">
+      <div class="err" id="emailErr" role="alert"></div>
+      <div class="center"><button class="big-btn" type="submit" id="emailBtn">Enviar código</button></div>
+    </form>
+    <form class="box" id="codeForm" hidden autocomplete="off">
+      <div class="barra" id="barraCodigo"><i class="on"></i><i></i><i></i><i></i></div>
+      <p class="paso" id="pasoCodigo">Paso 1 de 4 · Tu correo</p>
+      <h1>Revisa tu correo</h1>
+      <p id="codeText"></p>
+      <label for="codeIn">Código</label>
+      <input class="field code" id="codeIn" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required>
+      <div class="err" id="codeErr" role="alert"></div>
+      <div class="center"><button class="big-btn" type="submit" id="codeBtn">Entrar</button></div>
+      <p class="tiny center">¿No llegó? Revisa la carpeta de spam o <button type="button" class="link-btn" id="otroCorreo">usa otro correo</button>.</p>
+    </form>
+    <p class="tiny center" id="passLink" hidden><button type="button" class="link-btn" id="usarClave">Entrar con contraseña (equipo PetMi)</button></p>
+    <form class="box" id="passForm" hidden autocomplete="on">
+      <h1>Panel de PetMi</h1>
+      <p>Entra con el correo y la contraseña de tu cuenta de administradora.</p>
+      <label for="passEmail">Correo electrónico</label>
+      <input class="field" id="passEmail" type="email" autocomplete="username" required maxlength="120">
+      <label for="passIn">Contraseña</label>
+      <input class="field" id="passIn" type="password" autocomplete="current-password" required maxlength="200">
+      <div class="err" id="passErr" role="alert"></div>
+      <div class="center"><button class="big-btn" type="submit" id="passBtn">Entrar</button></div>
+      <p class="tiny center"><button type="button" class="link-btn" id="usarCodigo">Entrar con código por correo</button></p>
+    </form>
+  </div>
+</div>
+
+<!-- ====== MIS DATOS ====== -->
+<div id="perfilView" hidden>
+  <div class="lights" aria-hidden="true"></div>
+  <div class="narrow">
+    <div class="topbar"><button class="link-btn" id="perfilVolver">← Volver</button><button class="link-btn" data-salir>Salir</button></div>
+    <form class="box" id="perfilForm" autocomplete="on">
+      <h1>Tus datos</h1>
+      <p>Tu amigo secreto solo verá el nombre que elijas para él y tus ideas de regalo. Tu dirección y tu teléfono solo los ve PetMi, para la entrega.</p>
+      <label for="pNombre">Nombre completo <small>(para la entrega)</small></label>
+      <input class="field" id="pNombre" autocomplete="name" maxlength="80" required>
+      <label for="pPublico">Nombre que verá tu amigo secreto <small>(por ejemplo, Ana o Ana y Toby 🐶)</small></label>
+      <input class="field" id="pPublico" maxlength="40" required>
+      <label for="pWa">WhatsApp</label>
+      <input class="field" id="pWa" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" placeholder="5555 1234" required>
+      <label for="pMun">Municipio</label>
+      <input class="field" id="pMun" maxlength="60" placeholder="Guatemala, Mixco, Villa Nueva…" required>
+      <label for="pZona">Zona <small>(si aplica)</small></label>
+      <input class="field" id="pZona" maxlength="20" placeholder="Zona 10">
+      <label for="pDir">Dirección de entrega</label>
+      <textarea class="field" id="pDir" maxlength="300" autocomplete="street-address" placeholder="Calle, número, colonia o condominio, y una referencia"></textarea>
+      <p class="tiny" id="pDirNota" hidden>Ya tenemos tu dirección guardada. Escríbela de nuevo solo si quieres cambiarla.</p>
+      <label class="check"><input type="checkbox" id="pEdad"> <span>Confirmo que soy mayor de 18 años.</span></label>
+      <div class="err" id="perfilErr" role="alert"></div>
+      <div class="center"><button class="big-btn" type="submit" id="perfilBtn">Guardar mis datos</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- ====== MI INTERCAMBIO ====== -->
+<div id="meView" hidden>
+  <div class="lights" aria-hidden="true"></div>
+  <div class="narrow me">
+    <div class="topbar"><button class="link-btn" id="editarDatos">Editar mis datos</button><button class="link-btn" data-salir>Salir</button></div>
+    <h1 id="meHola"></h1>
+    <div class="facts" id="facts2"></div>
+    <div id="estado"></div>
+    <div class="fam-tabs" id="famTabs" role="tablist" aria-label="Tus mascotas" hidden></div>
+    <div id="entregaCard" hidden></div>
+    <div id="amigoBox" hidden>
+      <div class="card-tag">
+        <p class="lbl">Tu amigo secreto es…</p>
+        <div class="scratch" id="scratch">
+          <div class="secret" id="secretName">🎁</div>
+          <canvas id="scratchCv" aria-hidden="true"></canvas>
+        </div>
+        <button class="link-btn" id="revealBtn" style="margin-top:8px">Descubrir sin raspar</button>
+        <p class="msg bad" id="scratchErr" role="alert" hidden></p>
+      </div>
+      <section aria-labelledby="h-theirs">
+        <h2 class="sec" id="h-theirs">Ideas para tu amigo secreto</h2>
+        <div id="theirWishes"></div>
+        <div id="donaAmigo" hidden></div>
+      </section>
+    </div>
+    <div id="cuponBox" hidden></div>
+    <section id="mascSec" aria-labelledby="h-masc" hidden>
+      <h2 class="sec" id="h-masc">Tu mascota en el intercambio</h2>
+      <div id="mascBox"></div>
+    </section>
+    <input type="file" id="fotoIn" accept="image/*" hidden>
+    <input type="file" id="comproIn" accept="image/*" hidden>
+    <section id="mineSec" aria-labelledby="h-mine" hidden>
+      <h2 class="sec" id="h-mine">Lo que a ti te gustaría recibir</h2>
+      <p class="hint" style="margin:4px 0 0">Solo lo verá la persona que te tiene de amigo secreto. Puede ser para ti o para tu mascota.</p>
+      <div id="donaBox" hidden></div>
+      <form class="wish-form" id="wishForm">
+        <input class="field" id="wishInput" maxlength="120" placeholder="Ej. collar talla M, calcetas de gatito para mi mami, una correa larga" aria-label="Nueva idea de regalo" autocomplete="off">
+        <button class="small-btn" type="submit">Agregar</button>
+      </form>
+      <p class="msg bad" id="wishErr" role="alert" hidden></p>
+      <ul class="wishes" id="myWishes"></ul>
+    </section>
+    <details class="perfil-det" id="perfilDet" hidden>
+      <summary><span>👤 Mi perfil</span><small>Mi mascota, mi entrega y lo que me gustaría recibir</small></summary>
+      <div id="perfilCont"></div>
+    </details>
+    <div class="ayuda" id="ayudaBox" hidden>
+      <h2>¿Dudas o algún inconveniente?</h2>
+      <p>Escríbele a PetMi por WhatsApp y te ayudamos.</p>
+      <a class="wa-btn" id="waAyuda" target="_blank" rel="noopener">💬 Contactar a PetMi</a>
+    </div>
+  </div>
+  <footer><span>Amigo secreto PetMi 🐾</span><span id="contacto"></span></footer>
+</div>
+
+<!-- ====== PANEL DE PETMI ====== -->
+<div id="adminView" hidden>
+  <div class="admin-bar"><strong>Panel de PetMi · Amigo secreto</strong><a href="admin.html" style="color:var(--bg);font-weight:600">Panel general de Tribbi</a><button data-salir>Salir</button></div>
+  <div class="wrap admin">
+    <section>
+      <h2>Cómo va</h2>
+      <div class="nums" id="nums"></div>
+      <p class="msg"><button class="link-btn" id="refrescar">Actualizar números</button></p>
+    </section>
+
+    <section>
+      <h2>Sorteo</h2>
+      <p class="lead">Entran las inscripciones pagadas que tengan al menos una idea de regalo. Solo se puede hacer después del cierre de inscripciones, y repetir mientras nadie haya descubierto a su amigo secreto.</p>
+      <button class="big-btn" id="sortearBtn">Hacer el sorteo</button>
+      <p class="msg" id="sorteoMsg" role="status"></p>
+      <p class="lead" style="margin-top:14px">Al hacer el sorteo se manda un correo a cada participante: "¡Ya se hizo el sorteo!" con el enlace para descubrir a su amigo secreto. Si alguno no se pudo mandar, toca el botón de nuevo (nunca se manda dos veces a la misma persona).</p>
+      <button class="small-btn alt" id="avisoBtn">Mandar el aviso por correo</button>
+      <p class="msg" id="avisoMsg" role="status"></p>
+    </section>
+
+    <section>
+      <h2>Registrar regalos</h2>
+      <p class="lead">Escribe el código de la etiqueta. Para "Recibido en PetMi" y "Entregado", usa el código que trae el paquete. Para "Rescate entregado", usa el código de quien recibe.</p>
+      <div class="row">
+        <input class="field" id="codigoIn" placeholder="TR-XXXXXX" maxlength="12" aria-label="Código">
+        <button class="small-btn alt" data-marcar="recibido">Recibido en PetMi</button>
+        <button class="small-btn alt" data-marcar="entregado">Entregado</button>
+        <button class="small-btn alt" data-marcar="rescate_entregado">Rescate entregado</button>
+      </div>
+      <p class="msg" id="marcarMsg" role="status"></p>
+    </section>
+
+    <section>
+      <h2>Quién no tiene regalo en camino</h2>
+      <p class="lead">Regalos que todavía no han llegado a PetMi. Úsalo para recordarle a quien regala y, después del 15 de diciembre, para activar el Ángel de Rescate.</p>
+      <button class="small-btn" id="sinRegaloBtn">Cargar lista</button>
+      <div id="sinRegalo"></div>
+    </section>
+
+    <section>
+      <h2>Direcciones y envíos</h2>
+      <p class="lead">Confirma cada dirección por WhatsApp antes de armar la ruta. "Revisar" son lugares con cobertura parcial (Villa Nueva, otros municipios y departamentos). Si el mensajero no llega, márcalo como punto de entrega y escribe dónde recoger.</p>
+      <div class="row"><button class="small-btn" id="entregasBtn">Cargar lista</button>
+        <select class="field" id="entregasFiltro" style="max-width:240px;text-transform:none;letter-spacing:0" aria-label="Filtro">
+          <option value="">Todas</option><option value="sin">Sin confirmar</option><option value="revisar">Revisar cobertura</option>
+          <option value="q45">Envío mayor a Q35</option><option value="punto">Punto de entrega</option><option value="sin_dir">Sin dirección</option></select></div>
+      <p class="msg" id="entregasMsg" role="status"></p>
+      <div id="entregas"></div>
+    </section>
+
+    <section>
+      <h2>Donaciones</h2>
+      <p class="lead">Quienes pidieron donación en vez de regalo. Cada donación = lo que pagó quien regala (presupuesto del regalo) + el envío que ya pagó quien recibe. Estas personas no reciben paquete: no les actives el Ángel de Rescate.</p>
+      <button class="small-btn" id="donacionesBtn">Cargar lista</button>
+      <div id="donaciones"></div>
+    </section>
+
+    <section>
+      <h2>Ruta de entrega</h2>
+      <p class="lead">Regalos en PetMi y rescates pendientes de entregar, con dirección. Cada vez que se abre esta lista queda registrado.</p>
+      <div class="row"><button class="small-btn" id="rutaBtn">Ver ruta</button><button class="link-btn" id="copiarRuta" hidden>Copiar para WhatsApp</button></div>
+      <div id="ruta"></div>
+    </section>
+
+    <section>
+      <h2>Inscritos</h2>
+      <div class="row"><button class="small-btn" id="inscritosBtn">Cargar lista</button>
+        <label class="check" style="margin:0"><input type="checkbox" id="soloPend"> <span>Solo quienes no han pagado o no tienen ideas</span></label></div>
+      <div id="inscritos"></div>
+    </section>
+
+    <section>
+      <h2>Lista de espera de BookPal</h2>
+      <p class="lead">Personas que se apuntaron desde la home de Tribbi para que les avisen cuando BookPal abra.</p>
+      <div class="row"><button class="small-btn" id="esperaBtn">Cargar lista</button><button class="link-btn" id="copiarCorreos" hidden>Copiar correos</button></div>
+      <div id="espera"></div>
+    </section>
+
+    <section>
+      <h2>Al terminar</h2>
+      <p class="lead">Borra las direcciones de quienes participaron. Solo funciona cuando ya pasó el último día de entregas.</p>
+      <button class="link-btn" id="borrarDirBtn">Borrar direcciones de esta edición</button>
+      <p class="msg" id="borrarMsg" role="status"></p>
+    </section>
+  </div>
+  <footer><span>Amigo secreto PetMi 🐾</span></footer>
+</div>
+
+<script>
+(function(){
+'use strict';
+/* ═══════════ CONFIGURACIÓN ═══════════
+   La llave de Supabase es la llave PÚBLICA ("anon"): está pensada para ir en la página y NO es un secreto.
+   Lo que protege los datos es que las tablas de Tribbi están cerradas (ver 1_crear_tribbi.sql).
+   Nunca pegues aquí la llave "service_role" ni la llave secreta de Recurrente: esas van en variables de entorno de Vercel. */
+const CONFIG={
+  supabaseUrl:'https://ilcreewilnkchvozicyp.supabase.co',
+  supabaseAnonKey:'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlsY3JlZXdpbG5rY2h2b3ppY3lwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgwMDU3NTIsImV4cCI6MjA5MzU4MTc1Mn0.X5QoGsMIKU0oWd0q0qvKYxlbb1tZfMvttBxOwL0BCoM',
+  edicion:'navidad-petmi-2026',
+  recoleccionDesde:'2026-11-25T12:00:00-06:00',   // desde cuándo PetMi recoge los regalos (con la hora de Guatemala). Vacío = el día del sorteo
+  pagoApi:'/api/tribbi-pago',      // función de Vercel que crea el cobro en Recurrente (siguiente paso)
+  reglamentoUrl:'',                // enlace al reglamento completo, cuando esté publicado
+  contacto:'',                     // texto extra de contacto en el pie (opcional)
+  whatsapp:'50237673927',          // WhatsApp de PetMi para dudas y comprobantes (con 502, sin espacios)
+  // Cupón de la tienda para quienes ya pagaron (lo valida /api/crear-checkout con 17_cupon_amigoxmas.sql). codigo:'' lo esconde.
+  cupon:{codigo:'AMIGOXMAS',monto:25,vence:'31 de enero',tienda:'https://app.revistapetmi.com/tienda.html'}
+};
+const SB=CONFIG.supabaseUrl,KEY=CONFIG.supabaseAnonKey;
+const VERSION_PAGINA='v30';   // súbelo con cada cambio para saber qué versión está publicada
+const REGISTRO_PETZID='https://app.revistapetmi.com/registro.html';
+/* El intercambio sale de la dirección (?e=identificador); sin ella, el de CONFIG */
+const ED_URL=(new URLSearchParams(location.search).get('e')||'').toLowerCase().replace(/[^a-z0-9-]/g,'');
+const ED=ED_URL||CONFIG.edicion;
+const INV=(new URLSearchParams(location.search).get('i')||'').toUpperCase().replace(/[^A-Z0-9]/g,'');   // invitación (intercambios que no son públicos)
+const base=()=>location.pathname+(ED_URL?'?e='+ED_URL+(INV?'&i='+INV:''):'');
+const reduced=(typeof matchMedia==='function')&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+const $=s=>document.querySelector(s);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const TZ='America/Guatemala';
+function dia(s){if(!s)return '';const soloFecha=/^\d{4}-\d{2}-\d{2}$/.test(s);return new Date(soloFecha?s+'T12:00:00Z':s).toLocaleDateString('es-GT',{day:'numeric',month:'long',timeZone:soloFecha?'UTC':TZ})}
+function diaHora(s){return s?new Date(s).toLocaleString('es-GT',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit',timeZone:TZ}):''}
+const q=n=>'Q'+Number(n||0).toLocaleString('es-GT',{maximumFractionDigits:2});
+const mem={};
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return mem[k]||null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){mem[k]=v}},del(k){try{localStorage.removeItem(k)}catch(e){delete mem[k]}}};
+
+/* ── Sesión (Supabase Auth con código por correo; se guarda aparte de la sesión de PetMi) ── */
+const SK='tribbi_sesion';
+let ses=null;try{ses=JSON.parse(store.get(SK)||'null')}catch(e){ses=null}
+function guardarSesion(d){ses={at:d.access_token,rt:d.refresh_token,exp:Math.floor(Date.now()/1000)+(d.expires_in||3600),email:(d.user&&d.user.email)||(ses&&ses.email)||''};store.set(SK,JSON.stringify(ses))}
+function borrarSesion(){ses=null;store.del(SK)}
+async function auth(path,body,tk){
+  try{
+    const r=await fetch(SB+'/auth/v1/'+path,{method:'POST',headers:Object.assign({'Content-Type':'application/json',apikey:KEY},tk?{Authorization:'Bearer '+tk}:{}),body:JSON.stringify(body||{})});
+    let d={};try{d=await r.json()}catch(e){}
+    return {ok:r.ok,status:r.status,d:d};
+  }catch(e){return {ok:false,status:0,d:{}}}
+}
+let renovando=null;
+async function token(){
+  if(!ses)return null;
+  if(ses.exp-60>Date.now()/1000)return ses.at;
+  if(!renovando)renovando=auth('token?grant_type=refresh_token',{refresh_token:ses.rt}).then(r=>{renovando=null;if(r.ok&&r.d.access_token){guardarSesion(r.d);return ses.at}if(r.status!==0)borrarSesion();return null});
+  return renovando;
+}
+async function rpc(fn,args){
+  const tk=await token();
+  try{
+    const r=await fetch(SB+'/rest/v1/rpc/'+fn,{method:'POST',headers:{'Content-Type':'application/json',apikey:KEY,Authorization:'Bearer '+(tk||KEY)},body:JSON.stringify(args||{}),cache:'no-store'});
+    let d={};try{d=await r.json()}catch(e){}
+    if(r.ok&&d&&typeof d==='object')return {ok:d.ok!==false,d:d};
+    if(r.status===401||r.status===403)return {ok:false,d:{error:'sesion',mensaje:'Tu sesión venció. Vuelve a entrar con tu correo.'}};
+    if(r.status===404)return {ok:false,d:{error:'falta_sql',mensaje:'Falta correr 1_crear_tribbi.sql en Supabase.'}};
+    return {ok:false,d:{error:'servidor',mensaje:'Algo salió mal. Intenta de nuevo.',detalle:String((d&&d.message)||'').slice(0,160)}};
+  }catch(e){return {ok:false,d:{error:'red',mensaje:'Sin conexión. Revisa tu internet e intenta de nuevo.'}}}
+}
+
+/* ── Decoración y textos fijos ── */
+const bulbColors=['#D7263D','#F2B33D','#1F8A5B','#2F7FC1','#E0662A'];
+document.querySelectorAll('.lights').forEach(l=>l.innerHTML=Array.from({length:18},(_,i)=>`<span class="bulb" style="--c:${bulbColors[i%5]};--d:${(i%4)*.5}s"></span>`).join(''));
+if(CONFIG.contacto)$('#contacto').textContent='Dudas: '+CONFIG.contacto;
+if(CONFIG.whatsapp){const w=$('#waPie');w.hidden=false;w.href='https://wa.me/'+CONFIG.whatsapp+'?text='+encodeURIComponent('Hola PetMi 👋 Tengo una duda sobre el amigo secreto.')}
+/* Pie: "Powered by Tribbi" (con su logo, lleva a la portada de Tribbi) y la versión de la página */
+const LOGO_PATH="M125 547Q80 547 61.0 560.5Q42 574 38.5 595.0Q35 616 35 638Q35 661 39.0 681.5Q43 702 62.0 715.0Q81 728 126 728Q171 728 189.5 714.5Q208 701 212.0 680.0Q216 659 216 637Q216 615 212.0 594.0Q208 573 189.5 560.0Q171 547 125 547Z";
+function logoTribbi(){
+  const c=[['#F7B3C6',-.165],['#E86F94',.235],['#F2C14E',-.065],['#36D6C4',.135]];
+  const pieza=(f,l,cl)=>`<svg class="c${cl||''}" style="left:${l}em;top:.141em" viewBox="35 547 181 181"><path transform="translate(0 1275) scale(1 -1)" d="${LOGO_PATH}"${f?` fill="${f}"`:''}/></svg>`;
+  return `<span class="tb-logo">Tribb<span class="i" aria-hidden="true">i${c.map(([f,l])=>pieza(f,l)).join('')}${pieza(null,.035,' p')}</span></span>`;
+}
+document.querySelectorAll('footer').forEach(f=>{
+  const a=document.createElement('a');a.className='powered';a.href='./';a.setAttribute('aria-label','Powered by Tribbi: ir a la portada de Tribbi');
+  a.innerHTML='Powered by '+logoTribbi();f.appendChild(a);
+  const v=document.createElement('span');v.className='tiny';v.textContent=VERSION_PAGINA;f.appendChild(v);
+});
+
+/* ── Navegación: tribbi.html, tribbi.html?admin=1 y tribbi.html?pago=ok (regreso de Recurrente) ── */
+const VIEWS=['inicioView','loginView','perfilView','meView','adminView'];
+function show(v){VIEWS.forEach(x=>$('#'+x).hidden=x!==v);window.scrollTo(0,0);$('#menuBtn').hidden=v==='adminView';pintarMenu()}
+/* ── Menú: mi cuenta y accesos (la sesión es la misma de Tribbi, así que "Todos mis intercambios" abre la cuenta) ── */
+function pintarMenu(){
+  const conSes=!!ses,em=(ses&&ses.email)||'',nom=yo&&yo.perfil&&(yo.perfil.nombre_publico||yo.perfil.nombre);
+  $('#menuAv').textContent=conSes?((nom||em||'?').trim().charAt(0).toUpperCase()):'☰';
+  const wa=CONFIG.whatsapp?'https://wa.me/'+CONFIG.whatsapp+'?text='+encodeURIComponent('Hola PetMi 👋 Tengo una duda sobre el amigo secreto.'):'';
+  const tienda=CONFIG.cupon&&CONFIG.cupon.tienda;
+  $('#menuPanel').innerHTML=`<div class="cab"><b>Amigo secreto PetMi</b><button class="cerrar" id="menuCerrar" aria-label="Cerrar menú">×</button></div>
+    ${conSes?`<div class="menu-yo"><span class="menu-btn av" style="position:static;box-shadow:none;border:0;padding:0" aria-hidden="true"><span class="av">${esc((nom||em||'?').trim().charAt(0).toUpperCase())}</span></span><span style="min-width:0"><b>${esc(nom||'Mi cuenta')}</b><small>${esc(em)}</small></span></div>`:''}
+    <ul>
+      ${conSes?`<li><button type="button" data-menu="yo">🐾 Mi amigo secreto PetMi</button></li>`:`<li><button type="button" data-menu="entrar">🔑 Entrar con mi correo</button></li>`}
+      ${conSes&&yo&&yo.sorteo_hecho&&yo.tengo_amigo?`<li><button type="button" data-menu="perfil">👤 Mi perfil: mi mascota y lo que quiero recibir</button></li>`:''}
+      ${conSes&&yo&&yo.perfil?`<li><button type="button" data-menu="datos">✏️ Mis datos</button></li>`:''}
+      ${conSes?`<li><a href="entrar.html">🎁 Mi cuenta: todos mis intercambios</a></li>`:''}
+      ${tienda?`<li><a href="${esc(tienda)}" target="_blank" rel="noopener">🛍️ Tienda PetMi</a></li>`:''}
+      ${wa?`<li><a href="${esc(wa)}" target="_blank" rel="noopener">💬 Contactar a PetMi</a></li>`:''}
+      <li><button type="button" data-menu="como">❓ Cómo funciona</button></li>
+    </ul>
+    <div class="pie">${conSes?'<button class="small-btn alt" type="button" data-salir>Salir</button>':''}</div>`;
+}
+function abrirMenuPetmi(){pintarMenu();$('#menuPanel').classList.add('on');$('#menuVelo').classList.add('on');$('#menuPanel').setAttribute('aria-hidden','false');$('#menuBtn').setAttribute('aria-expanded','true');setTimeout(()=>{const c=$('#menuCerrar');if(c)c.focus()},50)}
+function cerrarMenuPetmi(){$('#menuPanel').classList.remove('on');$('#menuVelo').classList.remove('on');$('#menuPanel').setAttribute('aria-hidden','true');$('#menuBtn').setAttribute('aria-expanded','false')}
+$('#menuBtn').onclick=abrirMenuPetmi;$('#menuVelo').onclick=cerrarMenuPetmi;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')cerrarMenuPetmi()});
+$('#menuPanel').addEventListener('click',async e=>{
+  if(e.target.id==='menuCerrar'){cerrarMenuPetmi();return}
+  if(e.target.closest('a')||e.target.closest('[data-salir]')){cerrarMenuPetmi();return}
+  const b=e.target.closest('[data-menu]');if(!b)return;cerrarMenuPetmi();
+  const k=b.dataset.menu;
+  if(k==='yo')await showMe();
+  else if(k==='datos')abrirPerfil();
+  else if(k==='perfil'){if($('#meView').hidden)await showMe();abrirPerfilMio()}
+  else if(k==='entrar')$('#entrarBtn').click();
+  else if(k==='como'){show('inicioView');const c=document.querySelector('#inicioView h2');if(c)c.scrollIntoView()}
+});
+const qs=new URLSearchParams(location.search);
+const esAdmin=()=>new URLSearchParams(location.search).has('admin');
+let ed=null,yo=null,volverA=null;
+/* Regreso de Recurrente: ?pago=ok | pendiente | revisar | cancelado */
+const PAGO=qs.get('pago')||'';
+const DONA=qs.get('dona')||'';   // regreso de Recurrente de una donación: ok | pendiente | revisar | cancelado
+let recienPagado=false;
+const AVISO_PAGO={cancelado:'Cancelaste el pago. Tu lugar todavía no está confirmado: puedes pagar cuando quieras.',
+  revisar:'No pudimos confirmar tu pago. Si ya se te cobró, escríbele a PetMi con tu correo.',
+  pendiente:'Tu pago está en proceso. En cuanto se apruebe quedas inscrito.'};
+
+async function cargarEdicion(){
+  const r=await rpc('tribbi_edicion',{p_slug:ED});
+  if(r.ok){ed=r.d;pintarEdicion();return true}
+  $('#edErr').hidden=false;$('#edErr').textContent=r.d.mensaje||'No se pudo cargar el intercambio.';return false;
+}
+function pintarEdicion(){
+  if(ED_URL&&ed.nombre){const h=$('#inicioView .hero h1');if(h&&h.firstChild)h.firstChild.textContent=ed.nombre;document.title=ed.nombre}
+  const f=`<span class="chip">🎁 Regalo de ${q(ed.presupuesto_q)}</span><span class="chip">🚚 Envío ${q(ed.envio_q)}</span><span class="chip">📅 Sorteo el ${dia(ed.sorteo_en)}</span>`;
+  $('#facts1').innerHTML=f+(ed.inscripciones_abiertas?'<span class="chip ok">Inscripciones abiertas</span>':'');
+  $('#facts2').innerHTML=f;
+  $('#pasos').innerHTML=[
+    ['Inscríbete con tu correo y paga el envío',`Del ${dia(ed.inscripcion_desde)} al ${dia(ed.inscripcion_hasta)}. El envío cuesta ${q(ed.envio_q)} y lo hace el mensajero de PetMi. Con el pago queda confirmado tu lugar.`],
+    ed.min_ideas>0?['Deja al menos una idea de regalo','Puede ser para ti o para tu mascota. Sin ideas no entras al sorteo.']
+      :['Presenta a tu mascota','Elige a tu mascota de PetzID, súbele una foto y, si quieres, deja ideas de regalo.'],
+    ['Descubre a tu amigo secreto',`El ${dia(ed.sorteo_en)} raspas tu tarjeta y ves su nombre y sus ideas.`],
+    ['Compra y entrega el regalo a PetMi',`Presupuesto de ${q(ed.presupuesto_q)}. Márcalo con tu código y entrégalo a más tardar el ${dia(ed.entrega_hasta)}.`],
+    ['Recibe tu regalo en casa',`PetMi reparte del ${dia(ed.reparto_desde)} al ${dia(ed.reparto_hasta)}. Si tu amigo secreto falla, el Ángel de Rescate de PetMi te envía uno.`]
+  ].map(([t,s])=>`<li>${esc(t)}<span>${esc(s)}</span></li>`).join('');
+  const ab=ed.inscripciones_abiertas,antes=new Date()<new Date(ed.inscripcion_desde);
+  $('#entrarBtn').textContent=ab?'Inscribirme':'Entrar';
+  $('#yaInscritoBtn').hidden=!ab;
+  if(!ab&&antes){$('#edErr').hidden=false;$('#edErr').className='msg';$('#edErr').textContent=`Las inscripciones abren el ${dia(ed.inscripcion_desde)}.`}
+}
+
+async function route(){
+  if(!ed&&!await cargarEdicion()){show('inicioView');return}
+  if(esAdmin()){if(!await token()){volverA='admin';abrirLogin();return}await showAdmin();return}
+  if(!await token()){show('inicioView');if(PAGO){$('#edErr').hidden=false;$('#edErr').className='msg';$('#edErr').textContent='Entra con tu correo para ver cómo va tu inscripción.'}return}
+  await showMe();
+}
+$('#entrarBtn').onclick=()=>{volverA=null;token().then(t=>t?showMe():abrirLogin())};
+$('#yaInscritoBtn').onclick=$('#entrarBtn').onclick;
+$('#adminLink').onclick=()=>{history.pushState(null,'',base()+(ED_URL?'&':'?')+'admin=1');route()};
+document.addEventListener('click',e=>{if(e.target.closest('[data-go="inicio"]'))show('inicioView')});
+document.addEventListener('click',async e=>{
+  if(!e.target.closest('[data-salir]'))return;
+  const tk=ses&&ses.at;borrarSesion();yo=null;masc=null;if(tk)auth('logout',{},tk);
+  history.replaceState(null,'',base());show('inicioView');
+});
+window.addEventListener('popstate',()=>route());
+
+/* ── Entrar con código ── */
+let correo='';
+function abrirLogin(){
+  $('#emailForm').hidden=false;$('#codeForm').hidden=true;$('#passForm').hidden=true;$('#emailErr').textContent='';
+  $('#passLink').hidden=volverA!=='admin';
+  $('#pasoCorreo').hidden=$('#pasoCodigo').hidden=$('#barraCorreo').hidden=$('#barraCodigo').hidden=volverA==='admin'||!(ed&&ed.inscripciones_abiertas);
+  if(ses&&ses.email)$('#emailIn').value=ses.email;
+  show('loginView');setTimeout(()=>$('#emailIn').focus(),50);
+}
+$('#emailForm').addEventListener('submit',async e=>{
+  e.preventDefault();const v=$('#emailIn').value.trim().toLowerCase(),err=$('#emailErr'),b=$('#emailBtn');
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)){err.textContent='Revisa tu correo.';return}
+  b.disabled=true;err.textContent='';
+  const r=await auth('otp',{email:v,create_user:true});
+  b.disabled=false;
+  if(r.ok){correo=v;$('#codeText').textContent=`Escribe el código que enviamos a ${v}.`;$('#emailForm').hidden=true;$('#codeForm').hidden=false;$('#codeErr').textContent='';$('#codeIn').value='';setTimeout(()=>$('#codeIn').focus(),50);return}
+  err.textContent=r.status===429?'Se enviaron demasiados códigos. Revisa si ya te llegó uno (también en spam); si no, espera unos minutos y vuelve a intentar.':r.status===0?'Sin conexión. Revisa tu internet.':'No se pudo enviar el código. Intenta de nuevo.';
+});
+$('#codeForm').addEventListener('submit',async e=>{
+  e.preventDefault();const v=$('#codeIn').value.replace(/\D/g,''),err=$('#codeErr'),b=$('#codeBtn');
+  if(v.length<6){err.textContent='El código tiene 6 números.';return}
+  b.disabled=true;err.textContent='';
+  const r=await auth('verify',{type:'email',email:correo,token:v});
+  b.disabled=false;
+  if(r.ok&&r.d.access_token){guardarSesion(r.d);if(volverA==='admin'){await showAdmin();return}await showMe();return}
+  err.textContent=r.status===429?'Demasiados intentos. Espera un momento.':'Ese código no es válido o ya venció. Revisa el último correo que te llegó.';
+});
+$('#otroCorreo').onclick=()=>abrirLogin();
+/* Contraseña: solo para el equipo de PetMi (cuentas creadas a mano en Supabase). La familia y la comunidad entran con código. */
+$('#usarClave').onclick=()=>{$('#emailForm').hidden=true;$('#codeForm').hidden=true;$('#passLink').hidden=true;$('#passForm').hidden=false;$('#passErr').textContent='';
+  $('#passEmail').value=$('#emailIn').value;setTimeout(()=>($('#passEmail').value?$('#passIn'):$('#passEmail')).focus(),50)};
+$('#usarCodigo').onclick=()=>abrirLogin();
+$('#passForm').addEventListener('submit',async e=>{
+  e.preventDefault();const em=$('#passEmail').value.trim().toLowerCase(),pw=$('#passIn').value,err=$('#passErr'),b=$('#passBtn');
+  if(!em||!pw){err.textContent='Escribe tu correo y tu contraseña.';return}
+  b.disabled=true;err.textContent='';
+  const r=await auth('token?grant_type=password',{email:em,password:pw});
+  b.disabled=false;$('#passIn').value='';
+  if(r.ok&&r.d.access_token){guardarSesion(r.d);await showAdmin();return}
+  err.textContent=r.status===429?'Demasiados intentos. Espera unos minutos.':r.status===0?'Sin conexión. Revisa tu internet.':'Correo o contraseña incorrectos.';
+});
+
+/* ── Mis datos ── */
+function abrirPerfil(){
+  const p=(yo&&yo.perfil)||{};
+  $('#pNombre').value=p.nombre||'';$('#pPublico').value=p.nombre_publico||'';$('#pWa').value=p.whatsapp||'';
+  $('#pMun').value=p.municipio||'';$('#pZona').value=p.zona||'';$('#pDir').value='';
+  $('#pDirNota').hidden=!p.direccion;$('#pDir').placeholder=p.direccion?p.direccion:'Calle, número, colonia o condominio, y una referencia';
+  $('#pEdad').checked=!!yo&&!!yo.perfil;$('#perfilErr').textContent='';
+  $('#perfilVolver').hidden=!(yo&&yo.perfil);
+  show('perfilView');
+}
+$('#perfilVolver').onclick=()=>showMe();
+$('#editarDatos').onclick=()=>abrirPerfil();
+$('#perfilForm').addEventListener('submit',async e=>{
+  e.preventDefault();const b=$('#perfilBtn'),err=$('#perfilErr');b.disabled=true;err.textContent='';
+  const r=await rpc('tribbi_guardar_perfil',{p_nombre:$('#pNombre').value,p_nombre_publico:$('#pPublico').value,p_whatsapp:$('#pWa').value,
+    p_municipio:$('#pMun').value,p_zona:$('#pZona').value,p_direccion:$('#pDir').value,p_mayor_edad:$('#pEdad').checked});
+  b.disabled=false;
+  if(r.ok){await showMe();return}
+  if(r.d.error==='sesion'){borrarSesion();abrirLogin();return}
+  err.textContent=r.d.mensaje||'No se pudo guardar. Intenta de nuevo.';
+});
+
+/* ── Mi intercambio ── */
+async function showMe(){
+  const r=await rpc('tribbi_yo',conQuien({p_slug:ED}));
+  if(!r.ok){if(r.d.error==='sesion'){borrarSesion();abrirLogin();return}show('inicioView');$('#edErr').hidden=false;$('#edErr').className='msg bad';$('#edErr').textContent=r.d.mensaje;return}
+  yo=r.d;
+  const est=yo.inscripcion&&yo.inscripcion.estado,pendFam=(yo.familia||[]).some(f=>f.estado==='pendiente_pago');
+  if(PAGO==='ok'&&est==='pagada'&&!pendFam){recienPagado=true;history.replaceState(null,'',base())}
+  show('meView');renderMe(true);pintarMenu();
+  if(recienPagado)confetti();
+  if((PAGO==='ok'||PAGO==='pendiente')&&(est==='pendiente_pago'||pendFam))esperarPago();
+}
+/* Asistente de inscripción por pasos (2 mascota · 3 datos y dirección · 4 pago). ya = ya tiene inscripción pendiente de pago. */
+let ASIST_YA=false,abrirEnPaso=0,msgPaso4='';
+function asistente(ya){
+  ASIST_YA=ya;
+  const reglas=REGLAS_HTML;
+  return `<div class="status go" id="unirCard">
+      <div id="paso2">
+        <div class="barra"><i class="on"></i><i class="on"></i><i></i><i></i></div>
+        <p class="paso">Paso 2 de 4 · Tu mascota</p><h2>¿Quién participa?</h2>${ya?'<p class="tiny" style="margin:0 0 6px">Ya empezaste tu inscripción: revisa tus datos y termina con el pago.</p>':''}
+        <div id="petzBox"><p class="tiny">Buscando tu cuenta de PetzID…</p></div>
+        <div id="mascPre"></div>
+        <div id="donaPre"></div>
+        <div id="ideasPre"></div>
+        <p class="msg bad" id="err2" role="alert"></p>
+        <div class="nav-pasos"><span></span><button class="big-btn" type="button" data-ir="3">Continuar</button></div>
+      </div>
+      <div id="paso3" hidden>
+        <div class="barra"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></div>
+        <p class="paso">Paso 3 de 4 · Tus datos</p><h2>Para coordinar la entrega</h2>
+        <p class="tiny" style="margin:0">Tu amigo secreto no ve tu WhatsApp: solo PetMi, para la entrega.</p>
+        <ul class="resumen" id="resumenDatos"></ul>
+        <div id="campoNombre" hidden><label for="uNombre">Tu nombre</label><input class="field" id="uNombre" autocomplete="name" maxlength="80"></div>
+        <div id="campoWa" hidden><label for="uWa">WhatsApp</label><input class="field" id="uWa" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" placeholder="5555 1234"></div>
+        <div id="entregaSlot"></div>
+        <p class="msg bad" id="err3" role="alert"></p>
+        <div class="nav-pasos"><button class="link-btn" type="button" data-ir="2">← Atrás</button><button class="big-btn" type="button" data-ir="4">Continuar</button></div>
+      </div>
+      <div id="paso4" hidden>
+        <div class="barra"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div>
+        <p class="paso">Paso 4 de 4 · Pago</p><h2>Confirma tu lugar</h2>
+        <div id="resumenFinal"></div>
+        <div id="envioResumen"></div>
+        <p>Pagas <b data-envio>${q(ed.envio_q)}</b><span data-envio-det></span> de envío y con eso queda confirmado tu lugar. Después podrás dejar tus ideas de regalo. Las inscripciones cierran el ${dia(ed.inscripcion_hasta)}.</p>
+        ${ya?'<input type="checkbox" id="aceptoIn" checked hidden>':`${reglas}<label class="check"><input type="checkbox" id="aceptoIn"> <span>Leí y acepto el <a href="#reglasDet" data-ver-reglas>reglamento</a>.</span></label>`}
+        <p class="msg bad" id="inscErr" role="alert"></p>${ya?'<p class="msg" id="pagoMsg" role="status"></p>':''}
+        <div class="nav-pasos"><button class="link-btn" type="button" data-ir="3">← Atrás</button><button class="big-btn" id="inscBtn">${ya?'Pagar':'Inscribirme y pagar'} <span data-envio>${q(ed.envio_q)}</span></button></div>
+        ${ya?'<div id="comproSlot"></div>':''}
+      </div></div>`;
+}
+let REGLAS_HTML='';
+/* ── Varias mascotas por persona (27_varias_mascotas.sql) ──
+   La primera mascota es la inscripción de la persona; cada mascota adicional es otra inscripción a su cargo,
+   con su propio código, ideas, tarjeta y amigo secreto. El envío se cobra por mascota, en un solo pago.
+   QUIEN = la mascota que se está viendo en las pestañas (null = la primera). Va como p_insc a las funciones "mías". */
+let QUIEN=null,ENV_UNIT=null,nuevaMascAbierta=false,petzLista=null;
+const MAX_MASC=5;
+const conQuien=a=>QUIEN?Object.assign(a,{p_insc:QUIEN}):a;
+const familia=()=>(yo&&Array.isArray(yo.familia))?yo.familia:[];
+const varias=()=>familia().length>1;
+const actual=()=>{const id=yo&&yo.actual&&yo.actual.id;return familia().find(f=>f.id===id)||familia()[0]||null};
+const nombreMasc=f=>(f&&(f.nombre||(f.mascota&&f.mascota.nombre)))||'tu mascota';
+const pendientesFam=()=>familia().filter(f=>f.estado==='pendiente_pago');
+// Cuántas mascotas entran en el pago: antes de inscribirse, las elegidas; después, las que faltan por pagar
+function nPago(){
+  if(masc&&masc.local&&$('#unirCard'))return 1+(masc.extra||[]).length;
+  return pendientesFam().length||1;
+}
+// Las mascotas adicionales del paso 2: elegidas aquí (sin inscribir) o ya guardadas (inscrita, falta pagar)
+function extrasAsist(){
+  if(!masc)return [];
+  if(masc.local)return (masc.extra||[]).map(x=>({uid:x.uid||null,manual:x.manual||null,
+    nombre:x.uid?((masc.mascotas.find(m=>m.uid===x.uid)||{}).nombre||'Mascota'):x.manual.nombre}));
+  return familia().filter(f=>!f.principal).map(f=>{const m=f.mascota||{};
+    return {id:f.id,uid:m.uid||null,manual:m.uid?null:m,nombre:nombreMasc(f)}});
+}
+function pintarFamilia(){
+  const box=$('#famTabs');if(!box)return;
+  const i=yo&&yo.inscripcion,ver=varias()&&!!i&&(i.estado==='pagada'||(i.estado==='pendiente_pago'&&!ASIST_YA));
+  box.hidden=!ver;if(!ver){box.innerHTML='';return}
+  const act=actual();
+  box.innerHTML=familia().map(f=>`<button type="button" role="tab" data-quien="${esc(f.principal?'':f.id)}" aria-selected="${!!act&&act.id===f.id}">
+    <span class="ft">${fotoHTML(f.mascota||{})}</span><span>${esc(nombreMasc(f))}${f.estado==='pendiente_pago'?'<small> · falta pago</small>':''}</span></button>`).join('');
+}
+async function verMascota(id){
+  const antes=QUIEN;QUIEN=id;
+  const r=await rpc('tribbi_yo',conQuien({p_slug:ED}));
+  if(!r.ok){QUIEN=antes;return}
+  masc=null;don=null;pedido=null;editandoDesc=false;manEdit=false;mascMasAbierto=false;
+  yo=r.d;if(!yo.actual||yo.actual.principal)QUIEN=null;
+  renderMe(true);
+  const t=$('#famTabs');if(t&&!t.hidden)t.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+}
+async function refrescarYo(){
+  const r=await rpc('tribbi_yo',conQuien({p_slug:ED}));
+  if(r.ok){yo=r.d;if(QUIEN&&(!yo.actual||yo.actual.principal))QUIEN=null}
+  return r.ok;
+}
+function codigosHTML(){
+  return `<ul class="fam-codigos">${familia().map(f=>`<li><span class="tag">${esc(f.codigo)}</span> ${esc(nombreMasc(f))}${f.estado==='pendiente_pago'?' <small class="tiny">(falta el pago)</small>':''}</li>`).join('')}</ul>`;
+}
+// Ya pagó lo suyo y agregó otra mascota: falta pagar el envío de la nueva
+function pendFamHTML(abierto){
+  const p=pendientesFam();if(!p.length)return '';
+  const nombres=esc(p.map(nombreMasc).join(', ').replace(/, ([^,]*)$/,' y $1'));
+  return `<div class="status warn"><h2>Falta pagar el envío de ${nombres}</h2>
+    <p>${p.length>1?'Sus lugares quedan confirmados':'Su lugar queda confirmado'} cuando se aprueba el pago de <b data-envio></b><span data-envio-det></span>.</p>
+    ${abierto?`<p class="msg bad" id="inscErr" role="alert"></p><div class="nav-pasos"><span></span><button class="big-btn" id="pagarBtn">Pagar <span data-envio></span></button></div>`:'<p>Las inscripciones ya cerraron.</p>'}
+    <p class="msg" id="pagoMsg" role="status"></p>
+    <p class="tiny" style="margin:8px 0 0">${p.map(f=>`<button class="link-btn" type="button" data-quitar-masc="${esc(f.id)}" style="padding:0;margin-right:14px">Quitar a ${esc(nombreMasc(f))}</button>`).join('')}</p>
+    <div id="comproSlot"></div></div>`;
+}
+function extraFormHTML(k){
+  return `<div class="extra-fila"><input class="field" id="${k}Nom" maxlength="40" autocomplete="off" placeholder="Nombre de tu mascota" aria-label="Nombre de la mascota">
+    <select class="field" id="${k}Esp" aria-label="¿Qué es?">${ESPECIES.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select>
+    <button class="small-btn alt" type="button" data-extra-add="${k}">Agregar</button></div>`;
+}
+// Paso 2: mascotas adicionales escritas a mano (también para quien tiene PetzID y le falta una)
+function extrasHTML(){
+  const ex=extrasAsist(),man=ex.map((x,k)=>({x,k})).filter(o=>!o.x.uid),total=1+ex.length;
+  return `<div class="masc-extra"><b>${masc.mascotas.length?'¿Otra mascota que no está en PetzID?':'¿Otra de tus mascotas quiere participar?'}</b>
+    ${man.length?`<div class="chips">${man.map(o=>`<span>${emojiDe(o.x.manual)} ${esc(o.x.nombre)}<button type="button" data-quitar-masc="${esc(o.x.id||('l'+o.k))}" aria-label="Quitar a ${esc(o.x.nombre)}">×</button></span>`).join('')}</div>`:''}
+    ${total<MAX_MASC?extraFormHTML('ex'):`<p class="tiny" style="margin:6px 0 0">Máximo ${MAX_MASC} mascotas por persona.</p>`}
+    <p class="tiny" style="margin:8px 0 0">Cada mascota participa con su propio amigo secreto y paga su envío. Su foto y datos curiosos los agregas después de pagar, en su pestaña.</p></div>`;
+}
+// Ya inscrita, antes del sorteo: "Inscribir otra mascota"
+function nuevaMascHTML(){
+  if(!nuevaMascAbierta)return `<div style="margin-top:6px"><button class="small-btn alt" type="button" data-nueva-masc>➕ Inscribir otra mascota</button></div>`;
+  const usadas=familia().map(f=>f.mascota&&f.mascota.uid).filter(Boolean);
+  const libres=(petzLista||[]).filter(m=>!usadas.includes(m.uid));
+  const u=ENV_UNIT||Number(ed.envio_q)||0;
+  return `<div class="nueva-masc"><h3>➕ Otra mascota</h3>
+    <p class="tiny" style="margin:0">Participa con su propio amigo secreto y su propio regalo. El envío es por mascota: ${q(u)}.</p>
+    ${libres.length?`<div class="mascotas">${libres.map(m=>`<div class="masc"><button class="elegir" type="button" data-agregar-uid="${esc(m.uid)}" aria-label="Inscribir a ${esc(m.nombre)}"><span class="ft">${fotoHTML(m)}</span><span class="nm">${esc(m.nombre)}</span><span class="sb">${subtitulo(m)}</span></button></div>`).join('')}</div>
+      <p class="tiny" style="margin:10px 0 0">¿No está en PetzID? Escribe su nombre:</p>`:''}
+    ${extraFormHTML('nm2')}
+    <p class="msg bad" id="nuevaErr" role="alert"></p>
+    <button class="link-btn" type="button" data-nueva-cerrar style="padding:0;margin-top:6px">Cancelar</button></div>`;
+}
+async function agregarMascota(args,boton,errId){
+  const er=$('#'+errId);if(er)er.textContent='';if(boton)boton.disabled=true;
+  const r=await rpc('tribbi_mascota_agregar',Object.assign({p_slug:ED},args));
+  if(boton)boton.disabled=false;
+  if(!r.ok){const e2=$('#'+errId);if(e2)e2.textContent=r.d.error==='falta_sql'?'Falta correr 27_varias_mascotas.sql en Supabase.':(r.d.mensaje||'No se pudo agregar. Intenta de nuevo.');return false}
+  if(yo)yo.familia=r.d.familia||yo.familia;
+  nuevaMascAbierta=false;
+  if($('#unirCard')){pintarMascota();pintarIdeasPre();ponerEnvio();return true}
+  await refrescarYo();masc=null;renderMe(true);
+  const pb=$('#pagarBtn');if(pb)pb.scrollIntoView({behavior:reduced?'auto':'smooth',block:'center'});
+  return true;
+}
+// Paso 2 con PetzID: tocar una mascota la suma o la quita
+async function tocarAsist(uid){
+  const e2=$('#err2');if(e2)e2.textContent='';mascErr('');editandoDesc=false;
+  const ex=extrasAsist(),k=ex.findIndex(x=>x.uid===uid);
+  if(masc.local){
+    if(uid===masc.elegida){
+      const j=(masc.extra||[]).findIndex(x=>x.uid);
+      if(j<0){mascErr('Tiene que participar al menos una mascota.');return}
+      masc.elegida=masc.extra[j].uid;masc.extra.splice(j,1);
+    }else if(k>=0)masc.extra.splice(k,1);
+    else{
+      if(1+(masc.extra||[]).length>=MAX_MASC){mascErr(`Puedes inscribir hasta ${MAX_MASC} mascotas.`);return}
+      masc.extra=(masc.extra||[]).concat([{uid}]);
+    }
+    pintarMascota();pintarIdeasPre();ponerEnvio();return;
+  }
+  // Ya inscrita (falta pagar): se guarda al momento
+  if(uid===masc.elegida){   // quitar la primera: otra de las elegidas pasa a ser la primera
+    const o=ex.find(x=>x.uid);if(!o){mascErr('Tiene que participar al menos una mascota.');return}
+    const r=await rpc('tribbi_mascota_quitar',{p_slug:ED,p_insc:o.id});
+    if(!r.ok){mascErr(r.d.mensaje||'No se pudo cambiar. Intenta de nuevo.');return}
+    yo.familia=r.d.familia;await elegir(o.uid);await refrescarYo();pintarMascota();ponerEnvio();return;
+  }
+  if(k>=0){
+    const r=await rpc('tribbi_mascota_quitar',{p_slug:ED,p_insc:ex[k].id});
+    if(!r.ok){mascErr(r.d.mensaje||'No se pudo quitar. Intenta de nuevo.');return}
+    yo.familia=r.d.familia;pintarMascota();ponerEnvio();return;
+  }
+  if(1+ex.length>=MAX_MASC){mascErr(`Puedes inscribir hasta ${MAX_MASC} mascotas.`);return}
+  const r=await rpc('tribbi_mascota_agregar',{p_slug:ED,p_uid:uid});
+  if(!r.ok){mascErr(r.d.error==='falta_sql'?'Falta correr 27_varias_mascotas.sql en Supabase.':(r.d.mensaje||'No se pudo agregar. Intenta de nuevo.'));return}
+  yo.familia=r.d.familia;pintarMascota();pintarIdeasPre();ponerEnvio();
+}
+document.addEventListener('click',async e=>{
+  const t=e.target.closest('[data-quien]');
+  if(t){const id=t.dataset.quien||null;if(id!==QUIEN)await verMascota(id);return}
+  if(e.target.closest('[data-nueva-masc]')){
+    nuevaMascAbierta=true;
+    if(!petzLista){const r=await rpc('tribbi_mis_mascotas',{});petzLista=r.ok&&r.d&&Array.isArray(r.d.mascotas)?r.d.mascotas:[]}
+    renderMe(false);const n=$('#nm2Nom');if(n&&!petzLista.length)n.focus();return;
+  }
+  if(e.target.closest('[data-nueva-cerrar]')){nuevaMascAbierta=false;renderMe(false);return}
+  const a=e.target.closest('[data-agregar-uid]');
+  if(a){await agregarMascota({p_uid:a.dataset.agregarUid},a,'nuevaErr');return}
+  const x=e.target.closest('[data-extra-add]');
+  if(x){
+    const k=x.dataset.extraAdd,n=$('#'+k+'Nom'),s=$('#'+k+'Esp'),nom=n?n.value.trim().replace(/\s+/g,' ').slice(0,40):'';
+    const errId=k==='nm2'?'nuevaErr':'mascErr',er=$('#'+errId);
+    if(!nom){if(er)er.textContent='Escribe el nombre de tu mascota.';if(n)n.focus();return}
+    if(k==='ex'&&masc&&masc.local){   // todavía no se inscribe: se guarda al inscribirse
+      if(1+(masc.extra||[]).length>=MAX_MASC){if(er)er.textContent=`Puedes inscribir hasta ${MAX_MASC} mascotas.`;return}
+      masc.extra=(masc.extra||[]).concat([{manual:{nombre:nom,especie:s?s.value:'Perro'}}]);
+      pintarMascota();pintarIdeasPre();ponerEnvio();return;
+    }
+    await agregarMascota({p_nombre:nom,p_especie:s?s.value:'Perro'},x,errId);return;
+  }
+  const qm=e.target.closest('[data-quitar-masc]');
+  if(qm){
+    const id=qm.dataset.quitarMasc;
+    if(masc&&masc.local&&/^l\d+$/.test(id)){masc.extra.splice(Number(id.slice(1)),1);pintarMascota();pintarIdeasPre();ponerEnvio();return}
+    qm.disabled=true;
+    const r=await rpc('tribbi_mascota_quitar',{p_slug:ED,p_insc:id});
+    if(!r.ok){qm.disabled=false;alert(r.d.mensaje||'No se pudo quitar. Intenta de nuevo.');return}
+    if(yo)yo.familia=r.d.familia;if(QUIEN===id)QUIEN=null;
+    if($('#unirCard')){pintarMascota();pintarIdeasPre();ponerEnvio();return}
+    await refrescarYo();renderMe(true);
+  }
+});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||!e.target.id||!/^(ex|nm2)Nom$/.test(e.target.id))return;
+  e.preventDefault();const b=document.querySelector(`[data-extra-add="${e.target.id.slice(0,-3)}"]`);if(b)b.click();
+});
+function renderMe(fresh){
+  $('#meHola').textContent=yo.perfil&&yo.perfil.nombre_publico?`¡Hola, ${yo.perfil.nombre_publico}!`:'¡Hola!';
+  $('#editarDatos').hidden=!yo.perfil;
+  const i=yo.inscripcion,est=$('#estado');let h='';
+  const abierto=ed.inscripciones_abiertas,antes=new Date()<new Date(ed.inscripcion_desde);
+  const nIdeas=(yo.mis_ideas||[]).length,faltan=Math.max(0,ed.min_ideas-nIdeas);
+  const reglas=`<details class="rules" id="reglasDet"><summary>Leer el reglamento</summary><ol>
+      <li>Solo mayores de 18 años, dentro del área de entrega de PetMi. Puedes inscribir hasta 5 mascotas: cada una participa con su propio amigo secreto y su propio regalo.</li>
+      <li>El envío cuesta ${q(ed.envio_q)} por mascota y se paga al inscribirte. Después del sorteo no se reembolsa.</li>
+      <li>${ed.min_ideas>0?`Para entrar al sorteo necesitas al menos ${ed.min_ideas} idea en tu lista de deseos al cierre (${dia(ed.inscripcion_hasta)}).`:'No es necesario tener lista de regalos para participar.'}</li>
+      <li>El sorteo es el ${dia(ed.sorteo_en)}, al azar. Nadie queda consigo mismo.</li>
+      <li>El regalo tiene un presupuesto de ${q(ed.presupuesto_q)} y debe ser nuevo. No se permiten animales vivos, alimentos perecederos, medicamentos, alcohol, tabaco, armas, artículos ilegales ni contenido para adultos.</li>
+      <li>Envuélvelo, márcalo con tu código y entrégalo a PetMi a más tardar el ${dia(ed.entrega_hasta)}. PetMi te avisará cómo y dónde.</li>
+      <li>Quien no entregue a tiempo pierde el pago del envío y puede quedar fuera de futuras ediciones.</li>
+      <li>Tu dirección se guarda cifrada y solo la ve PetMi. Tu amigo secreto solo ve tu nombre público y tus ideas.</li>
+      <li>No reveles a quién le regalas ni contactes a tu amigo secreto para pedirle datos.</li>
+      ${(ed.reglas||[]).map(t=>`<li>${esc(t)}</li>`).join('')}
+    </ol>${CONFIG.reglamentoUrl?`<a href="${esc(CONFIG.reglamentoUrl)}" target="_blank" rel="noopener">Reglamento completo</a>`:''}</details>`;
+  REGLAS_HTML=reglas;ASIST_YA=false;
+  if(!i||i.estado==='cancelada'){
+    if(abierto)h=asistente(false);
+    else h=`<div class="status"><h2>${antes?'Las inscripciones todavía no abren':'Las inscripciones ya cerraron'}</h2><p>${antes?`Abren el ${dia(ed.inscripcion_desde)}. Tus datos ya quedaron guardados.`:'Gracias por tu interés. Te esperamos en el próximo intercambio.'}</p></div>`;
+  }else if(i.estado==='excluida'){
+    h=`<div class="status warn"><h2>Tu inscripción no está habilitada</h2><p>Escríbele a PetMi para más información.</p></div>`;
+  }else if(i.estado==='pendiente_pago'&&abierto){
+    h=asistente(true);
+    if(fresh&&AVISO_PAGO[PAGO])abrirEnPaso=4;      // volvió de Recurrente sin pagar: directo al paso del pago
+  }else if(i.estado==='pendiente_pago'){
+    h=`<div class="status warn"><p class="paso">Paso 4 de 4 · Pago</p><h2>Falta pagar el envío</h2><p>Tu lugar queda confirmado cuando se aprueba el pago de <b data-envio>${q(ed.envio_q)}</b><span data-envio-det></span>. Después podrás dejar tus ideas de regalo.${abierto?'':' Las inscripciones ya cerraron.'}</p>
+      ${abierto?`<p class="msg bad" id="inscErr" role="alert"></p><button class="big-btn" id="pagarBtn">Pagar <span data-envio>${q(ed.envio_q)}</span></button>`:''}<p class="msg" id="pagoMsg" role="status"></p><div id="comproSlot"></div></div>`;
+  }else if(!yo.sorteo_hecho){
+    const nomAct=varias()?esc(nombreMasc(actual())):'';
+    h=pendFamHTML(abierto)+`<div class="status go"><h2>${recienPagado?'¡Pago recibido, ya estás dentro! 🎉':'¡Estás inscrito! 🎉'}</h2>${varias()?`<p>Participan con estos códigos</p>${codigosHTML()}`:`<p>Tu código es</p><span class="tag">${esc(i.codigo)}</span>`}
+      <p>El sorteo es el ${dia(ed.sorteo_en)}. Ese día vuelve aquí para descubrir a tu amigo secreto${varias()?' de cada una':''}.</p>
+      ${faltan?`<p><b>${varias()?`A ${nomAct} le falta`:'Te falta'} agregar ${faltan} idea de regalo</b> para entrar al sorteo.</p>`:''}
+      ${abierto&&familia().length<MAX_MASC?nuevaMascHTML():''}</div>`;
+  }else if(!yo.tengo_amigo){
+    h=`<div class="status warn"><h2>No entraste al sorteo</h2><p>Al cierre de inscripciones tu pago o tu lista de deseos no estaban completos. Si crees que es un error, escríbele a PetMi.</p></div>`;
+  }else{
+    const m=yo.mi_regalo||{},pm=yo.para_mi,da=don&&don.amigo&&don.amigo.dona_a?don.amigo:null;
+    if(da)h=`<div class="status go"><h2>${da.pagada_en?'¡Gracias por tu donación! 💚':'Tu amigo secreto pidió una donación'}</h2>
+      <p>${da.pagada_en?`Donaste ${q(da.monto||don.donacion_q)} y, con el envío de ${q(da.envio_q)} que ya pagó tu amigo secreto, PetMi entrega ${q(da.total)} a ${esc(da.dona_a)} en su nombre. No tienes que comprar ni entregar regalo.`:`En vez de comprar el regalo, dona ${q(don.donacion_q)} (el presupuesto del regalo). Con el envío de ${q(da.envio_q)} que ya pagó tu amigo secreto, PetMi entrega ${q(da.total)} a ${esc(da.dona_a)} en su nombre.`}</p>
+      <ul class="steps"><li class="done"><b>✓</b>Descubre a tu amigo secreto</li><li class="${da.pagada_en?'done':''}"><b>${da.pagada_en?'✓':'○'}</b>Dona ${q(don.donacion_q)} a ${esc(da.dona_a)}</li></ul></div>`;
+    else{
+    const desde=CONFIG.recoleccionDesde?dia(CONFIG.recoleccionDesde):dia(ed.sorteo_en);
+    const paso=(n,ok,html)=>`<li class="${ok?'done':''}"><b>${ok?'✓':n+'.'}</b><span>${html}</span></li>`;
+    h=`<div class="status go"><h2>${varias()?`Regalo de ${esc(nombreMasc(actual()))}: instrucciones`:'Instrucciones de empaque'}</h2>${varias()&&yo.actual?`<p>Marca este regalo con el código <span class="tag">${esc(yo.actual.codigo)}</span></p>`:''}
+      <ol class="steps empaque">
+        ${paso(1,!!m.recibido_petmi_en,'Envuelve el regalo de forma segura y no visible.')}
+        ${paso(2,!!m.recibido_petmi_en,'Puedes incluir una tarjeta o nota especial para tu amigo.')}
+        ${paso(3,!!m.recibido_petmi_en,`PetMi coordinará contigo la recolección a partir del ${esc(desde)}.`+(m.recibido_petmi_en?' <b>¡Ya lo recibimos!</b>':''))}
+        ${paso(4,!!m.entregado_en,'PetMi se encarga de entregar tu regalo.'+(m.entregado_en?' <b>¡Entregado!</b>':''))}
+      </ol></div>`;
+    }
+    if(pm&&pm.entregado_en)h+=`<div class="status ${pm.confirmado_en?'':'go'}"><h2>${pm.confirmado_en?'Confirmaste que recibiste tu regalo 🎁':'¡Tu regalo ya fue entregado! 🎁'}</h2>
+      ${pm.confirmado_en?'<p>Gracias por participar.</p>':'<p>Cuando lo tengas en tus manos, confírmalo aquí.</p><button class="small-btn alt" id="recibiBtn">Ya recibí mi regalo</button>'}</div>`;
+  }
+  est.innerHTML=h;
+  const ib=$('#inscBtn');if(ib)ib.onclick=inscribirme;
+  const pb=$('#pagarBtn');if(pb)pb.onclick=pagar;
+  const rb=$('#recibiBtn');if(rb)rb.onclick=confirmarRecibido;
+  if($('#unirCard'))cargarPetzid();
+  if($('#comproSlot')&&fresh!==false)cargarComprobante();else if($('#comproSlot')&&compro)$('#comproSlot').innerHTML=comproHTML();
+  pintarAyuda();
+  if(i&&i.estado==='pendiente_pago'&&AVISO_PAGO[PAGO]&&$('#pagoMsg')&&!$('#pagoMsg').textContent)$('#pagoMsg').textContent=AVISO_PAGO[PAGO];
+  // Mascota: solo con la inscripción pagada
+  const pagada=!!i&&i.estado==='pagada';
+  const conLugar=pagada||(!!i&&i.estado==='pendiente_pago'&&!ASIST_YA);
+  if(!conLugar)$('#mascSec').hidden=true;else if(fresh)cargarMascota();
+  // Amigo secreto
+  const verAmigo=yo.sorteo_hecho&&yo.tengo_amigo;$('#amigoBox').hidden=!verAmigo;
+  ordenarMe(verAmigo);
+  if(verAmigo)renderAmigo(fresh);
+  if(pagada&&fresh)cargarDonacion();
+  if(pagada&&fresh&&ideasPend().length)subirIdeasPend().then(()=>renderMe(false));
+  pintarCupon(pagada);
+  const inscrita=!!i&&['pagada','pendiente_pago'].includes(i.estado);
+  if(!inscrita||ASIST_YA)$('#entregaCard').hidden=true;else if(fresh)cargarEntrega();else pintarEntrega();
+  pintarDonacion();
+  // Mis ideas
+  const editable=i&&!['cancelada','excluida'].includes(i.estado)&&new Date()<=new Date(ed.entrega_hasta);
+  $('#mineSec').hidden=!pagada;$('#wishForm').hidden=!editable;
+  renderMine(editable);
+  const nm=varias()?esc(nombreMasc(actual())):'';
+  $('#h-mine').innerHTML=nm?`Lo que a ${nm} le gustaría recibir`:'Lo que a ti te gustaría recibir';
+  $('#h-masc').innerHTML=nm?`${nm} en el intercambio`:'Tu mascota en el intercambio';
+  pintarFamilia();ponerEnvio();
+}
+function renderAmigo(fresh){
+  const a=yo.amigo;
+  {const l=document.querySelector('#amigoBox .lbl');if(l)l.textContent=varias()?`${nombreMasc(actual())} le regala a…`:'Tu amigo secreto es…'}
+  if(fresh){$('#secretName').textContent=a?a.nombre:'🎁';$('#revealBtn').hidden=!!a;$('#scratchErr').hidden=true;setupScratch(!!a)}
+  $('#h-theirs').textContent=a?`Ideas para ${a.nombre}`:'Ideas para tu amigo secreto';
+  $('#theirWishes').innerHTML=(a&&a.mascota?amigoMascotaHTML(a.mascota):'')+(!a?'<p class="empty">Raspa tu tarjeta para ver sus ideas de regalo.</p>'
+    :a.ideas.length?`<ul class="wishes">${a.ideas.map(w=>`<li><span>${esc(w.texto)}</span></li>`).join('')}</ul>`
+    :'<p class="empty">Todavía no tiene ideas. Vuelve a revisar en unos días.</p>');
+}
+function renderMine(editable){
+  const mine=yo.mis_ideas||[];
+  $('#myWishes').innerHTML=mine.length
+    ?mine.map(w=>`<li><span>${esc(w.texto)}</span>${editable?`<button class="icon-btn" data-wish="${esc(w.id)}" aria-label="Quitar idea">×</button>`:''}</li>`).join('')
+    :'<p class="empty">Aún no agregas ideas. Dale una pista a tu amigo secreto.</p>';
+}
+function wishErr(m){const e=$('#wishErr');e.hidden=!m;e.textContent=m||''}
+$('#wishForm').addEventListener('submit',async e=>{
+  e.preventDefault();const v=$('#wishInput').value.trim();if(!v)return;wishErr('');
+  const r=await rpc('tribbi_idea_agregar',conQuien({p_slug:ED,p_texto:v}));
+  if(r.ok){yo.mis_ideas=r.d.ideas;$('#wishInput').value='';renderMe(false)}
+  else if(r.d.error==='sesion'){borrarSesion();abrirLogin()}else wishErr(r.d.mensaje||'No se pudo agregar. Intenta de nuevo.');
+});
+$('#myWishes').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-wish]');if(!b)return;wishErr('');
+  const r=await rpc('tribbi_idea_borrar',conQuien({p_slug:ED,p_id:Number(b.dataset.wish)}));
+  if(r.ok){yo.mis_ideas=r.d.ideas;renderMe(false)}
+  else if(r.d.error==='sesion'){borrarSesion();abrirLogin()}else wishErr(r.d.mensaje||'No se pudo quitar. Intenta de nuevo.');
+});
+
+/* Paso 2: con el correo validado se busca su cuenta de PetzID (nombre y WhatsApp). Solo se pide lo que falte. */
+let datosPz={nombre:'',wa:'',tiene:false};
+async function cargarPetzid(){
+  const r=await rpc('tribbi_mis_datos_petzid',{}),box=$('#petzBox');if(!box)return;
+  const d=r.ok?r.d:{},pz=d.petzid||{},tb=d.tribbi||{};
+  const nombre=tb.nombre||pz.nombre||'',wa=tb.whatsapp||pz.whatsapp||'';
+  datosPz={nombre,wa,tiene:!!d.tiene_petzid};
+  const correo=(ses&&ses.email)||'';
+  cargarZonas().then(async()=>{
+    if(ASIST_YA&&ZONAS){const r2=await rpc('tribbi_mi_entrega',{p_slug:ED});miEnt=r2.ok?r2.d:null;if(miEnt&&miEnt.envio_q)ponerEnvio(miEnt.envio_q)}
+    const sl=$('#entregaSlot');if(sl&&ZONAS){sl.innerHTML=entregaCamposHTML(ASIST_YA?miEnt:null);pintarNotaLugar()}
+    if(abrirEnPaso){const n=abrirEnPaso;abrirEnPaso=0;irPaso(n)}
+  });
+  if(d.tiene_petzid)box.innerHTML=`<div class="petz"><b>🐾 Encontramos tu cuenta de PetzID</b>${esc(nombre||correo)}</div>`;
+  else box.innerHTML=`<div class="petz"><b>No encontramos una cuenta de PetzID con ${esc(correo||'tu correo')}</b>No pasa nada: cuéntanos de tu mascota aquí abajo. Si ya tiene PetzID con otro correo, <button type="button" class="link-btn" data-salir style="padding:0">entra con ese correo</button>.</div>`;
+  cargarMascota();   // con o sin PetzID: sin mascotas en PetzID se piden sus datos a mano
+  pintarIdeasPre();
+  $('#uNombre').value=nombre;$('#uWa').value=wa;
+  cargarDonacionPre();
+}
+/* Paso 2: "¿Qué prefieres recibir?" se elige ANTES de pagar.
+   Sin inscripción se guarda aquí (local) y se manda a Supabase al inscribirse. Ya inscrito (pendiente de pago) se guarda al momento.
+   Si falta 22_donacion_opciones.sql no se muestra y se elige después de pagar, como antes. */
+async function cargarDonacionPre(){
+  const slot=$('#donaPre');if(!slot||!DONA_EL)return;
+  if(ASIST_YA){const r=await rpc('tribbi_donacion',{p_slug:ED});don=r.ok?r.d:null}
+  else{
+    const r=await rpc('tribbi_donacion_opciones',{p_slug:ED});
+    if(!r.ok||!r.d||!r.d.ok){don=null;return}
+    const env=Number(r.d.envio_q)||0,dq=Number(r.d.donacion_q)||0,antes=don&&don.local?don.mi.dona_a:null;
+    don={local:true,donacion_q:dq,opciones:r.d.opciones||[],puede_cambiar:true,amigo:null,mi:{dona_a:antes,envio_q:env,total:dq+env}};
+  }
+  if(!don||!$('#donaPre'))return;
+  slot.appendChild(DONA_EL);pintarDonacion();
+}
+/* El envío (Q35/Q45) depende del lugar que elige en el paso 3: se recalcula el total de la donación. */
+function donaEnvio(envio){
+  if(!don||!don.mi||!envio)return;
+  don.mi.envio_q=Number(envio);don.mi.total=Number(don.donacion_q)+Number(envio);
+  if(DONA_EL&&DONA_EL.isConnected&&don.puede_cambiar)pintarDonacion();
+}
+/* ── Donación en vez de regalo ──
+   Quien recibe elige "prefiero una donación a…"; quien regala, al descubrirlo, la paga en línea (Recurrente).
+   Monto y organizaciones salen de Supabase (tribbi_donacion, 16_donaciones.sql). Sin ese SQL no se muestra nada. */
+let don=null,donEditando=false;
+const DONA_EL=document.getElementById('donaBox');   // se mueve debajo de la foto de la mascota; se guarda la referencia
+const AVISO_DONA={ok:'¡Gracias! Tu donación quedó registrada. 💚',pendiente:'Tu donación está en proceso. En cuanto se apruebe queda registrada.',
+  revisar:'No pudimos confirmar tu donación. Si ya se te cobró, escríbele a PetMi.',cancelado:'Cancelaste la donación. Puedes hacerla cuando quieras.'};
+async function cargarDonacion(){
+  if(DONA_EL&&!DONA_EL.isConnected&&$('#mineSec'))$('#mineSec').insertBefore(DONA_EL,$('#mineSec').firstChild);   // venía del paso 2
+  const r=await rpc('tribbi_donacion',conQuien({p_slug:ED}));
+  const antes=JSON.stringify(don&&don.amigo);
+  don=r.ok?r.d:null;
+  if(DONA==='ok'&&don&&don.amigo&&don.amigo.pagada_en&&!cargarDonacion.festejo){cargarDonacion.festejo=true;confetti();history.replaceState(null,'',base())}
+  if(JSON.stringify(don&&don.amigo)!==antes)renderMe(false);else pintarDonacion();
+}
+function pintarDonacion(){
+  const box=DONA_EL,am=$('#donaAmigo');
+  if(!don){box.hidden=true;am.hidden=true;return}
+  // Lo mío (quien recibe)
+  const mi=don.mi||{};box.hidden=false;
+  if(mi.recibida_en)box.innerHTML=`<div class="dona hecha"><h3>💚 Se donaron ${q(mi.total)} en tu nombre</h3><p>Tu amigo secreto donó ${q(mi.monto||don.donacion_q)} y se sumó tu envío de ${q(mi.envio_q)}: PetMi entrega <b>${q(mi.total)} a ${esc(mi.dona_a)}</b>. ¡Gracias por participar así!</p></div>`;
+  else if(!don.puede_cambiar)box.innerHTML=`<div class="dona"><h3>🎁 ¿Qué prefieres recibir?</h3>
+    <p>${mi.dona_a?`Una <b>donación de ${q(mi.total)} a ${esc(mi.dona_a)}</b> en tu nombre.`:'Un regalo 🎁.'}</p>
+    <p class="tiny">Tu amigo secreto ya te descubrió: ya no se puede cambiar.</p></div>`;
+  else{
+    const ops=don.opciones||[],otra=mi.dona_a&&!ops.includes(mi.dona_a)?mi.dona_a:'';
+    const sel=mi.dona_a?(otra?'__otra':mi.dona_a):'';
+    box.innerHTML=`<div class="dona"><h3>🎁 ¿Qué prefieres recibir?</h3>
+      <label class="opc"><input type="radio" name="donaTipo" value="regalo" ${mi.dona_a?'':'checked'}> 🎁 Un regalo</label>
+      <div class="opc dona-fila"><label class="opc" style="margin:0"><input type="radio" name="donaTipo" value="donacion" ${mi.dona_a?'checked':''}> 💚 Donación a</label>
+        <select class="field" id="donaSel" aria-label="Organización para la donación">
+          <option value="" ${sel===''?'selected':''} disabled>Elige…</option>
+          ${ops.map(o=>`<option value="${esc(o)}" ${sel===o?'selected':''}>${esc(o)}</option>`).join('')}
+          <option value="__otra" ${sel==='__otra'?'selected':''}>Otra…</option>
+        </select></div>
+      <div id="donaOtraBox" ${sel==='__otra'?'':'hidden'}><label for="donaOtra" class="tiny" style="margin:8px 0 4px">¿Cuál? Escribe su nombre</label>
+        <div class="fila" style="margin-top:0"><input class="field" id="donaOtra" maxlength="80" value="${esc(otra)}" placeholder="Ej. Refugio Patitas Felices" style="flex:1;min-width:180px"><button class="small-btn alt" type="button" data-dona-guardar>Guardar</button></div></div>
+      <p class="tiny" style="margin:10px 0 0">${mi.dona_a?`Tu amigo secreto dona ${q(don.donacion_q)} y se suma tu envío de ${q(mi.envio_q)}: PetMi entrega <b>${q(mi.total)} en tu nombre</b>.`
+        :`Con donación, tu amigo secreto dona ${q(don.donacion_q)} en vez de comprarte un regalo, se suma tu envío de ${q(mi.envio_q)} y PetMi entrega ${q(mi.total)} en tu nombre.`}</p>
+      <p class="msg" id="donaErr" role="status"></p></div>`;
+  }
+  if(DONA_EL.closest('#donaPre'))pintarIdeasPre();
+  // Lo de mi amigo secreto (quien regala)
+  const da=don.amigo;
+  if(!da||!da.dona_a){am.hidden=true;am.innerHTML='';return}
+  am.hidden=false;
+  am.innerHTML=da.pagada_en
+    ?`<div class="dona hecha"><h3>✓ Donación hecha</h3><p>Donaste ${q(da.monto||don.donacion_q)} (${esc(diaHora(da.pagada_en))}). Con su envío, PetMi entrega <b>${q(da.total)} a ${esc(da.dona_a)}</b> en nombre de tu amigo secreto. No tienes que comprar ni entregar regalo.</p></div>`
+    :`<div class="dona"><h3>💚 Pidió una donación a ${esc(da.dona_a)}</h3>
+      <p>En vez de comprarle un regalo, dona <b>${q(don.donacion_q)}</b> en línea (el presupuesto del regalo). Se suma el envío de ${q(da.envio_q)} que ya pagó, y PetMi entrega <b>${q(da.total)} a ${esc(da.dona_a)}</b> en su nombre. No tienes que entregar nada.</p>
+      <p class="msg" id="donaMsg" role="status">${esc(AVISO_DONA[DONA]&&DONA!=='ok'?AVISO_DONA[DONA]:'')}</p>
+      <div class="fila"><button class="big-btn" type="button" id="donarBtn">Donar ${q(don.donacion_q)}</button></div></div>`;
+}
+/* Se guarda solo al elegir (Regalo, o una organización de la lista). "Otra…" se guarda con su botón. */
+async function guardarDona(valor,boton){
+  if(don&&don.local){   // todavía no está inscrito: se guarda al inscribirse
+    don.mi.dona_a=valor||null;pintarDonacion();
+    const m0=$('#donaErr');if(m0){m0.className='msg';m0.textContent=valor?'Listo ✓ Se guarda al inscribirte.':''}
+    return;
+  }
+  const m=$('#donaErr');if(m){m.className='msg';m.textContent='Guardando…'}
+  if(boton)boton.disabled=true;
+  const r=await rpc('tribbi_mi_donacion',conQuien({p_slug:ED,p_dona_a:valor||null}));
+  if(boton)boton.disabled=false;
+  if(!r.ok){const m2=$('#donaErr');if(m2){m2.className='msg bad';m2.textContent=r.d.mensaje||'No se pudo guardar. Intenta de nuevo.'}return}
+  don=r.d;pintarDonacion();
+  const m3=$('#donaErr');if(m3){m3.className='msg';m3.textContent='Guardado ✓'}
+}
+document.addEventListener('change',e=>{
+  if(e.target.id==='donaSel'){
+    const r=document.querySelector('input[name=donaTipo][value=donacion]');if(r)r.checked=true;
+    const b=$('#donaOtraBox');b.hidden=e.target.value!=='__otra';
+    if(!b.hidden){$('#donaOtra').focus();return}
+    guardarDona(e.target.value);
+  }
+  if(e.target.name==='donaTipo'){
+    if(DONA_EL.closest('#donaPre'))pintarIdeasPre();
+    if(e.target.value==='regalo'){$('#donaOtraBox').hidden=true;if(don&&don.mi&&don.mi.dona_a)guardarDona('')}
+    else{const v=$('#donaSel').value;if(!v)$('#donaSel').focus();else if(v!=='__otra')guardarDona(v);else{$('#donaOtraBox').hidden=false;$('#donaOtra').focus()}}
+  }
+});
+document.addEventListener('click',async e=>{
+  if(e.target.closest('[data-dona-editar]')){donEditando=true;pintarDonacion();return}
+  if(e.target.closest('[data-dona-cancelar]')){donEditando=false;pintarDonacion();return}
+  if(e.target.closest('[data-dona-guardar]')){
+    const b=e.target.closest('[data-dona-guardar]'),tipo=(document.querySelector('input[name=donaTipo]:checked')||{}).value||'regalo';
+    const op=tipo==='donacion'?$('#donaSel').value:'';
+    if(tipo==='donacion'&&!op){$('#donaErr').textContent='Elige a qué organización.';$('#donaSel').focus();return}
+    const v=op==='__otra'?$('#donaOtra').value.trim():op;
+    if(op==='__otra'&&v.length<2){$('#donaErr').className='msg bad';$('#donaErr').textContent='Escribe el nombre de la organización.';$('#donaOtra').focus();return}
+    await guardarDona(v,b);return;
+  }
+  if(e.target.id==='donarBtn'){
+    const b=e.target,m=$('#donaMsg');b.disabled=true;m.className='msg';m.textContent='Abriendo el pago…';
+    const tk=await token();if(!tk){abrirLogin();return}
+    try{
+      const r=await fetch(CONFIG.pagoApi,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tk},body:JSON.stringify({tipo:'donacion',slug:ED})});
+      let d={};try{d=await r.json()}catch(_){}
+      if(r.ok&&d.url){b.disabled=false;m.textContent='';pagoEnPagina(d,'donacion',b);return}
+      m.className='msg bad';m.textContent=d.mensaje||'No se pudo abrir el pago. Intenta de nuevo.';
+    }catch(_){m.className='msg bad';m.textContent='Sin conexión. Revisa tu internet e intenta de nuevo.'}
+    b.disabled=false;
+  }
+});
+
+/* ── Dirección de entrega y envío por lugar (18_direccion_envio.sql). Sin ese SQL, todo sigue como antes (envío fijo). ── */
+let ZONAS=null,miEnt=null,ubic=null,entEditando=false;
+async function cargarZonas(){
+  if(ZONAS)return ZONAS;
+  const r=await rpc('tribbi_zonas_envio',{p_slug:ED});
+  ZONAS=r.ok&&Array.isArray(r.d.zonas)&&r.d.zonas.length?r.d.zonas:null;
+  return ZONAS;
+}
+const zonaPor=n=>(ZONAS||[]).find(z=>z.nombre===n)||null;
+const zonaElegida=()=>{const s=$('#uLugar');return s?zonaPor(s.value):null};
+function ponerEnvio(v){
+  if(v)ENV_UNIT=Number(v);const u=ENV_UNIT||Number(ed&&ed.envio_q)||0,n=nPago();
+  document.querySelectorAll('[data-envio]').forEach(e=>e.textContent=q(u*n));
+  document.querySelectorAll('[data-envio-det]').forEach(e=>e.textContent=n>1?` (${n} mascotas × ${q(u)})`:'');
+}
+function entregaCamposHTML(actual){
+  const a=actual||{},grupos={};
+  (ZONAS||[]).forEach(z=>{(grupos[z.envio_q]=grupos[z.envio_q]||[]).push(z)});
+  const ops=Object.keys(grupos).sort((x,y)=>x-y).map(k=>`<optgroup label="Envío ${q(k)}">${grupos[k].map(z=>`<option value="${esc(z.nombre)}" ${a.lugar===z.nombre?'selected':''}>${esc(z.nombre)}</option>`).join('')}</optgroup>`).join('');
+  return `<div class="ent-campos">
+    <label for="uLugar">¿Dónde vives?</label>
+    <select class="field" id="uLugar"><option value="">Elige tu municipio…</option>${ops}</select>
+    <p class="ent-nota" id="lugarNota" hidden></p>
+    <div id="campoZona" hidden><label for="uZona">Zona</label><input class="field" id="uZona" inputmode="numeric" maxlength="20" placeholder="Ej. 10" value="${esc(a.zona||'')}"></div>
+    <label for="uDir">Dirección completa</label>
+    <textarea class="field" id="uDir" maxlength="300" autocomplete="street-address" placeholder="Calle o avenida, número, colonia o condominio, y una referencia (ej. portón negro, frente a la tienda)"></textarea>
+    ${a.tiene_direccion?'<p class="tiny" style="margin:4px 0 0">Por seguridad no mostramos la dirección que ya tenemos: escríbela completa de nuevo.</p>':''}
+    <div class="fila"><button type="button" class="link-btn" id="ubicBtn" style="padding:0">📍 Usar mi ubicación actual (opcional)</button><span class="tiny" id="ubicTxt">${a.ubicacion?'Ya tenemos tu ubicación ✓':''}</span></div>
+    <span class="envio-chip" id="envioChip" hidden></span></div>`;
+}
+function pintarNotaLugar(){
+  const z=zonaElegida(),n=$('#lugarNota');if(!n)return;
+  n.hidden=!(z&&z.nota);n.textContent=z&&z.nota?'⚠️ '+z.nota:'';
+  $('#campoZona').hidden=!(z&&z.pide_zona);
+  const c=$('#envioChip');if(c){c.hidden=!z;c.textContent=z?`🚚 Envío: ${q(z.envio_q)}`:''}
+}
+function leerEntrega(){
+  const z=zonaElegida();
+  return {lugar:z?z.nombre:'',zona:($('#uZona')||{}).value||'',dir:(($('#uDir')||{}).value||'').trim(),ubic:ubic};
+}
+function validarEntrega(){
+  if(!ZONAS||!$('#uLugar'))return '';
+  const d=leerEntrega(),z=zonaElegida();
+  if(!z){$('#uLugar').focus();return 'Elige dónde vives.'}
+  if(z.pide_zona&&!d.zona.trim()){$('#uZona').focus();return 'Escribe tu zona.'}
+  if(!d.dir&&miEnt&&miEnt.tiene_direccion&&miEnt.lugar===z.nombre)return '';   // se queda la dirección que ya tenemos
+  if(d.dir.length<10){$('#uDir').focus();return 'Escribe tu dirección completa: calle, número, colonia y una referencia.'}
+  return '';
+}
+document.addEventListener('change',e=>{if(e.target.id==='uLugar'){pintarNotaLugar();const x=$('#err3');if(x)x.textContent=''}});
+document.addEventListener('click',e=>{
+  if(e.target.id!=='ubicBtn')return;
+  const t=$('#ubicTxt');
+  if(!navigator.geolocation){t.textContent='Tu navegador no permite compartir la ubicación.';return}
+  t.textContent='Buscando…';
+  navigator.geolocation.getCurrentPosition(p=>{
+    ubic=p.coords.latitude.toFixed(6)+','+p.coords.longitude.toFixed(6);
+    t.innerHTML=`Ubicación lista ✓ <a href="https://maps.google.com/?q=${ubic}" target="_blank" rel="noopener">ver en el mapa</a>`;
+  },()=>{t.textContent='No pudimos obtener tu ubicación. No pasa nada: con la dirección es suficiente.'},{enableHighAccuracy:true,timeout:15000});
+});
+async function cargarEntrega(){
+  await cargarZonas();
+  if(!ZONAS){$('#entregaCard').hidden=true;return}
+  const r=await rpc('tribbi_mi_entrega',{p_slug:ED});
+  miEnt=r.ok?r.d:null;
+  if(miEnt&&miEnt.envio_q)ponerEnvio(miEnt.envio_q);
+  pintarEntrega();
+}
+function pintarEntrega(){
+  const c=$('#entregaCard');
+  if(!ZONAS||!miEnt){c.hidden=true;return}
+  c.hidden=false;if(miEnt.envio_q)ponerEnvio(miEnt.envio_q);
+  if(!miEnt.tiene_direccion&&!$('#perfilDet').hidden)$('#perfilDet').open=true;
+  const falta=!miEnt.tiene_direccion,pend=yo&&yo.inscripcion&&yo.inscripcion.estado==='pendiente_pago';
+  const lugar=miEnt.lugar?esc(miEnt.lugar)+(miEnt.zona?`, zona ${esc(miEnt.zona)}`:''):'';
+  let estado;
+  if(falta)estado='<p><b>Falta tu dirección de entrega.</b> La necesitamos para enviarte tu regalo'+(pend?' y para saber cuánto es el envío.':'.')+'</p>';
+  else if(miEnt.modo==='punto')estado=`<p>📍 <b>Tu regalo se entrega en un punto de entrega.</b></p>${miEnt.nota?`<p class="ent-nota">${esc(miEnt.nota)}</p>`:'<p class="tiny">PetMi te escribirá por WhatsApp para coordinar dónde y cuándo recogerlo.</p>'}`;
+  else if(miEnt.modo==='domicilio')estado=`<p>✓ <b>Dirección confirmada.</b> El mensajero de PetMi te lo lleva a ${lugar}.</p>`;
+  else estado=`<p>${lugar}. PetMi te escribirá por WhatsApp para confirmar tu dirección.</p>`;
+  c.innerHTML=`<div class="entrega ${falta?'falta':miEnt.modo?'ok':''}"><h3>🚚 Tu entrega</h3>${estado}
+    ${!falta?`<span class="envio-chip">Envío ${q(miEnt.envio_q)}${varias()?' por mascota':''}</span>`:''}
+    ${(falta||entEditando)?`${entregaCamposHTML(miEnt)}<p class="msg" id="entMsg" role="status"></p>
+      <div class="fila"><button class="small-btn alt" type="button" id="entGuardar">Guardar dirección</button>${falta?'':'<button class="link-btn" type="button" id="entCancelar">Cancelar</button>'}</div>`
+      :`<div class="fila"><button class="link-btn" type="button" id="entCambiar" style="padding:0">Cambiar mi dirección</button></div><p class="msg" id="entMsg" role="status"></p>`}</div>`;
+  if(falta||entEditando)pintarNotaLugar();
+}
+document.addEventListener('click',async e=>{
+  if(e.target.id==='entCambiar'){entEditando=true;pintarEntrega();return}
+  if(e.target.id==='entCancelar'){entEditando=false;pintarEntrega();return}
+  if(e.target.id!=='entGuardar')return;
+  const b=e.target,m=$('#entMsg'),v=validarEntrega();
+  if(v){m.className='msg bad';m.textContent=v;return}
+  const d=leerEntrega();b.disabled=true;
+  const r=await rpc('tribbi_guardar_entrega',{p_slug:ED,p_lugar:d.lugar,p_zona:d.zona,p_direccion:d.dir,p_ubicacion:d.ubic});
+  b.disabled=false;
+  if(!r.ok){m.className='msg bad';m.textContent=r.d.mensaje||'No se pudo guardar. Intenta de nuevo.';return}
+  miEnt=r.d;entEditando=false;ponerEnvio(miEnt.envio_q);pintarEntrega();
+  const m2=$('#entMsg');if(m2){m2.className='msg';m2.textContent='Dirección guardada ✓'}
+  const ie=$('#inscErr');if(ie)ie.textContent='';
+});
+
+/* ── Panel de PetMi: direcciones y envíos ── */
+let entregasLista=[];
+function waConfirmar(x){
+  const n=String(x.whatsapp||'').replace(/\D/g,'').replace(/^(\d{8})$/,'502$1');
+  const t=`Hola ${x.nombre||''} 👋 Te escribimos de PetMi por el Amigo secreto. ¿Nos confirmas tu dirección de entrega?\n${[x.direccion,x.zona?'zona '+x.zona:'',x.lugar].filter(Boolean).join(', ')}`;
+  return n?'https://wa.me/'+n+'?text='+encodeURIComponent(t):'';
+}
+function pintarEntregasAdmin(){
+  const f=$('#entregasFiltro').value;
+  const l=entregasLista.filter(x=>!f||(f==='sin'&&!x.confirmada_en)||(f==='revisar'&&x.revisar&&!x.confirmada_en)||(f==='q45'&&Number(x.envio_q)>35)||(f==='punto'&&x.modo==='punto')||(f==='sin_dir'&&!x.lugar));
+  const nom={pagada:'Pagada',pendiente_pago:'Sin pagar'};
+  $('#entregas').innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`<div class="scroll"><table><thead><tr><th>Código</th><th>Persona</th><th>Lugar</th><th>Dirección</th><th>Entrega</th></tr></thead><tbody>${l.map(x=>{
+    const wa=waConfirmar(x);
+    return `<tr><td class="nw">${esc(x.codigo)}<br><span class="tiny">${esc(nom[x.estado]||x.estado)}${x.dona_a?' · 💚 Donación':''}</span></td>
+      <td>${esc(x.nombre||'')}<br>${wa?`<a class="tiny" href="${esc(wa)}" target="_blank" rel="noopener">💬 ${esc(x.whatsapp)}</a>`:''}</td>
+      <td>${x.lugar?esc(x.lugar):'<b>Sin dirección</b>'}${x.zona?`<br><span class="tiny">Zona ${esc(x.zona)}</span>`:''}<br><span class="tiny">Envío ${q(x.envio_q)}${x.revisar?' · ⚠️ Revisar':''}</span></td>
+      <td>${esc(x.direccion||'')}${x.ubicacion?`<br><a class="tiny" href="https://maps.google.com/?q=${esc(x.ubicacion)}" target="_blank" rel="noopener">📍 Ver en el mapa</a>`:''}</td>
+      <td>${x.modo==='domicilio'?'✓ Domicilio':x.modo==='punto'?'📍 Punto de entrega'+(x.nota?`<br><span class="tiny">${esc(x.nota)}</span>`:''):'Por confirmar'}
+        <br>${x.modo!=='domicilio'?`<button class="link-btn" data-ent="domicilio" data-cod="${esc(x.codigo)}">✓ Domicilio</button>`:''}<button class="link-btn" data-ent="punto" data-cod="${esc(x.codigo)}">📍 ${x.modo==='punto'?'Cambiar punto':'Punto'}</button>${x.modo?`<button class="link-btn" data-ent="pendiente" data-cod="${esc(x.codigo)}">↺</button>`:''}</td></tr>`}).join('')}</tbody></table></div>`;
+}
+async function cargarEntregasAdmin(){
+  const r=await admin('tribbi_admin_entregas'),m=$('#entregasMsg');
+  if(!r.ok){m.className='msg bad';m.textContent=r.d.error==='falta_sql'?'Falta correr 18_direccion_envio.sql en Supabase.':falloAdmin(r,'No se pudo cargar.');return}
+  entregasLista=r.d.entregas||[];
+  const sin=entregasLista.filter(x=>!x.confirmada_en).length;
+  m.className='msg';m.textContent=`${entregasLista.length} inscripciones · ${sin} sin confirmar · ${entregasLista.filter(x=>!x.lugar).length} sin dirección`;
+  pintarEntregasAdmin();
+}
+$('#entregasBtn').onclick=cargarEntregasAdmin;
+$('#entregasFiltro').onchange=()=>{if(entregasLista.length)pintarEntregasAdmin()};
+$('#entregas').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-ent]');if(!b)return;
+  let nota=null;
+  if(b.dataset.ent==='punto'){nota=prompt('¿Dónde y cuándo recoge su regalo? (lo verá la persona en su página)','');if(nota===null)return}
+  const r=await admin('tribbi_admin_marcar_entrega',{p_codigo:b.dataset.cod,p_accion:b.dataset.ent,p_nota:nota});
+  if(!r.ok){alert(falloAdmin(r,'No se pudo guardar.'));return}
+  cargarEntregasAdmin();
+});
+
+/* ── Panel de PetMi: donaciones ── */
+$('#donacionesBtn').onclick=async()=>{
+  const r=await admin('tribbi_admin_donaciones'),el=$('#donaciones');
+  if(!r.ok){el.innerHTML=`<p class="msg bad">${esc(r.d.error==='falta_sql'?'Falta correr 19_donacion_110.sql en Supabase.':falloAdmin(r,'No se pudo cargar.'))}</p>`;return}
+  const l=r.d.donaciones||[],o=r.d.por_organizacion||[];
+  el.innerHTML=!l.length?'<p class="msg">Nadie ha pedido donación todavía.</p>'
+    :`<div class="nums" style="margin-top:12px">${o.map(x=>`<div><b>${q(x.total_pagado)}</b><span>${esc(x.dona_a)} · ${Number(x.pagadas)} pagada${x.pagadas==1?'':'s'}${x.pendientes?`, ${Number(x.pendientes)} pendiente${x.pendientes==1?'':'s'}`:''}</span></div>`).join('')}</div>
+     <div class="scroll"><table><thead><tr><th>Organización</th><th>Recibe</th><th>Quien regala pagó</th><th>Envío de quien recibe</th><th>Total a entregar</th><th>Estado</th></tr></thead><tbody>${l.map(x=>`<tr>
+       <td>${esc(x.dona_a)}</td><td class="nw">${esc(x.recibe)}<br><span class="tiny">${esc(x.recibe_nombre||'')}</span></td>
+       <td class="nw">${q(x.regalo_q)}</td><td class="nw">${q(x.envio_q)}</td><td class="nw"><b>${q(x.total)}</b></td>
+       <td class="nw">${x.pagada_en?'✓ Pagada<br><span class="tiny">'+esc(diaHora(x.pagada_en))+'</span>':'Pendiente'}</td></tr>`).join('')}</tbody></table></div>`;
+};
+
+/* ── Cupón de la tienda PetMi (solo con la inscripción pagada) ── */
+function pintarCupon(pagada){
+  const c=CONFIG.cupon||{},box=$('#cuponBox');
+  if(!pagada||!c.codigo){box.hidden=true;return}
+  box.hidden=false;
+  box.innerHTML=`<div class="cupon"><span class="ic" aria-hidden="true">🛍️</span><div class="tx">
+    <h3>Regalo de PetMi para ti: ${q(c.monto)} en la tienda</h3>
+    <span class="cod">${esc(c.codigo)}</span>
+    <p>Úsalo una vez con este mismo correo${ses&&ses.email?` (${esc(ses.email)})`:''}, sin compra mínima${c.vence?`, hasta el ${esc(c.vence)}`:''}. No se combina con otras ofertas.</p>
+    <div class="acciones"><button class="small-btn alt" type="button" data-copiar-cupon>Copiar código</button>${c.tienda?`<a class="link-btn" href="${esc(c.tienda)}" target="_blank" rel="noopener">Ir a la tienda →</a>`:''}</div></div></div>`;
+}
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-copiar-cupon]');if(!b)return;
+  const c=(CONFIG.cupon||{}).codigo;
+  try{await navigator.clipboard.writeText(c);b.textContent='Copiado ✓'}catch(_){prompt('Copia el código:',c)}
+});
+
+/* ── Contactar a PetMi y comprobante de pago ── */
+function waLink(texto){return CONFIG.whatsapp?'https://wa.me/'+CONFIG.whatsapp+'?text='+encodeURIComponent(texto):''}
+function datosParaPetMi(){
+  const i=yo&&yo.inscripcion,n=yo&&yo.perfil&&(yo.perfil.nombre||yo.perfil.nombre_publico);
+  return [`Intercambio: ${ed?ed.nombre:ED}`,n?`Nombre: ${n}`:'',ses&&ses.email?`Correo: ${ses.email}`:'',varias()?`Códigos: ${familia().map(f=>nombreMasc(f)+' '+f.codigo).join(', ')}`:(i&&i.codigo?`Código: ${i.codigo}`:'')].filter(Boolean).join('\n');
+}
+function pintarAyuda(){
+  const ok=!!CONFIG.whatsapp;$('#ayudaBox').hidden=!ok;
+  if(ok)$('#waAyuda').href=waLink(`Hola PetMi 👋 Tengo una duda sobre el amigo secreto.\n${datosParaPetMi()}`);
+}
+let compro=null;   // {comprobante_url, comprobante_en}
+function comproHTML(){
+  const wa=compro&&compro.comprobante_url?waLink(`Hola PetMi 👋 Ya pagué el envío del amigo secreto pero mi pago no aparece. Aquí está mi comprobante:\n${compro.comprobante_url}\n${datosParaPetMi()}`):'';
+  return `<div class="compro" id="comproBox"><b>¿Ya pagaste y tu pago no aparece?</b>
+    ${compro&&compro.comprobante_url
+      ?`<span class="tiny">Subiste tu comprobante (${esc(diaHora(compro.comprobante_en))}). PetMi lo revisará y confirmará tu lugar.</span>
+        <img src="${esc(compro.comprobante_url)}" alt="Tu comprobante">
+        <div class="fila">${wa?`<a class="wa-btn" href="${esc(wa)}" target="_blank" rel="noopener">💬 Avisar a PetMi</a>`:''}<button class="link-btn" type="button" data-compro>Cambiar comprobante</button></div>`
+      :`<span class="tiny">Sube una foto o captura del comprobante y PetMi lo revisa.</span>
+        <div class="fila"><button class="small-btn alt" type="button" data-compro>📎 Subir comprobante</button></div>`}
+    <p class="msg bad" id="comproErr" role="alert"></p></div>`;
+}
+async function cargarComprobante(){
+  const r=await rpc('tribbi_comprobante',{p_slug:ED,p_url:null});
+  const box=$('#comproSlot');if(!box)return;
+  if(!r.ok){box.innerHTML='';return}      // sin 15_comprobante.sql: no se muestra
+  compro=r.d;box.innerHTML=comproHTML();
+}
+document.addEventListener('click',e=>{if(e.target.closest('[data-compro]')){$('#comproIn').value='';$('#comproIn').click()}});
+$('#comproIn').addEventListener('change',async e=>{
+  const archivo=e.target.files&&e.target.files[0];if(!archivo)return;
+  const er=()=>$('#comproErr'),b=document.querySelector('[data-compro]');
+  if(!/^image\//.test(archivo.type||'')){er().textContent='Sube una foto o captura de pantalla (JPG o PNG).';return}
+  if(b){b.disabled=true;b.textContent='Subiendo…'}
+  const b64=await achicar(archivo,1600);
+  let url=null;
+  if(b64)for(const espera of [0,1200,2500]){
+    if(espera)await new Promise(r=>setTimeout(r,espera));
+    try{const r=await fetch('/api/subir-foto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({photoBase64:b64,mimeType:'image/jpeg',fileName:'comprobante_'+Date.now()+'.jpg'})});
+      const d=await r.json();if(d&&d.ok&&d.url){url=d.url;break}}catch(_){}
+  }
+  const r=url?await rpc('tribbi_comprobante',{p_slug:ED,p_url:url}):null;
+  if(r&&r.ok){compro=r.d;$('#comproSlot').innerHTML=comproHTML();return}
+  if(b){b.disabled=false;b.textContent='📎 Subir comprobante'}
+  er().textContent=!b64?'No pudimos leer esa imagen. Prueba con otra.':(r&&r.d.mensaje)||'No pudimos subir el comprobante. Revisa tu conexión e intenta de nuevo.';
+});
+const ultimos4=w=>'•••• '+String(w).replace(/\D/g,'').slice(-4);
+function pintarResumenDatos(){
+  const {nombre,wa}=datosPz;
+  $('#resumenDatos').innerHTML=(nombre?`<li><small>Nombre</small>${esc(nombre)}</li>`:'')+(wa?`<li><small>WhatsApp${datosPz.tiene?' (de tu PetzID)':''}</small>${esc(ultimos4(wa))}</li>`:'');
+  $('#campoNombre').hidden=!!nombre;$('#campoWa').hidden=!!wa;
+}
+function irPaso(n){
+  if(n!==4)cerrarPagoEnPagina();   // "← Atrás" con el pago abierto: se cierra el pago
+  [2,3,4].forEach(k=>{const el=$('#paso'+k);if(el)el.hidden=k!==n});
+  if(n===3)pintarResumenDatos();
+  if(n===4){
+    const z=zonaElegida();
+    $('#envioResumen').innerHTML=z?`<span class="envio-chip">🚚 Envío a ${esc(z.nombre)}: ${q(z.envio_q)}${nPago()>1?' por mascota':''}</span>`:'';
+    if(z){ponerEnvio(z.envio_q);donaEnvio(z.envio_q)}else ponerEnvio();
+    const el=masc&&(masc.mascotas.find(m=>m.uid===masc.elegida)||(!masc.mascotas.length&&masc.manual&&masc.manual.nombre?masc.manual:null));
+    const da=don&&don.mi&&don.mi.dona_a;
+    const recibe=don?`<p class="tiny" style="margin:8px 0 0"><b>Quieres recibir:</b> ${da?`💚 una donación de ${q(don.mi.total)} a ${esc(da)}, en tu nombre`:'🎁 un regalo'} · <button type="button" class="link-btn" data-ir="2" style="padding:0">cambiar</button></p>`:'';
+    const ex=extrasAsist();
+    $('#resumenFinal').innerHTML=(el?amigoMascotaHTML(el).replace('Le regalas a','Participa'):'')
+      +(ex.length?`<p class="tiny" style="margin:8px 0 0"><b>También participa${ex.length>1?'n':''}:</b> ${ex.map(x=>esc(x.nombre)).join(', ')}</p>`:'')+recibe;
+  }
+  if(n===4&&msgPaso4){const e=$('#inscErr');if(e)e.textContent=msgPaso4;msgPaso4=''}
+  const c=$('#unirCard');if(c)c.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+  const f=$('#paso'+n+' input:not([type=checkbox])');if(f&&!f.closest('[hidden]'))setTimeout(()=>f.focus(),60);
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-ir]');if(!b)return;const n=Number(b.dataset.ir);
+  if(n===3&&!$('#paso2').hidden){   // salir del paso 2: si tiene varias mascotas, que elija una
+    if(masc&&masc.mascotas.length>1&&!masc.elegida){$('#err2').textContent='Toca la mascota que participa.';return}
+    if(editandoDesc){$('#err2').textContent='Guarda o cancela los datos curiosos antes de seguir.';return}
+    if(masc&&!masc.mascotas.length&&$('#manNom')){   // sin PetzID: su nombre es obligatorio
+      if(!leerManual().nombre){$('#err2').textContent='Escribe el nombre de tu mascota.';$('#manNom').focus();return}
+      if(!masc.local){guardarManual().then(ok=>{if(ok){$('#err2').textContent='';irPaso(3)}});return}
+    }
+    const dn=document.querySelector('#donaPre input[name=donaTipo][value=donacion]');
+    if(dn&&dn.checked&&!(don&&don.mi&&don.mi.dona_a)){$('#err2').textContent='Elige a qué organización quieres la donación, o marca "Un regalo".';return}
+    $('#err2').textContent='';
+  }
+  if(n===4){
+    const nombre=$('#uNombre').value.trim(),wa=$('#uWa').value.trim();
+    if(!$('#campoNombre').hidden&&nombre.length<2){$('#err3').textContent='Escribe tu nombre.';$('#uNombre').focus();return}
+    if(!$('#campoWa').hidden&&wa.replace(/\D/g,'').length<8){$('#err3').textContent='Escribe tu WhatsApp (8 números).';$('#uWa').focus();return}
+    const m=validarEntrega();if(m){$('#err3').textContent=m;return}
+    $('#err3').textContent='';
+  }
+  irPaso(n);
+});
+document.addEventListener('input',e=>{if(e.target.id==='uWa'||e.target.id==='uNombre'){const x=$('#err3');if(x)x.textContent=''}});
+document.addEventListener('click',e=>{const a=e.target.closest('[data-ver-reglas]');if(!a)return;e.preventDefault();const d=$('#reglasDet');if(d){d.open=true;d.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'})}});
+async function inscribirme(){
+  const err=$('#inscErr'),b=$('#inscBtn');
+  const nIn=$('#uNombre'),wIn=$('#uWa'),nombre=nIn?nIn.value.trim():'',wa=wIn?wIn.value.trim():'';
+  if(!$('#aceptoIn').checked){err.textContent='Para inscribirte debes aceptar el reglamento.';return}
+  b.disabled=true;err.textContent='';
+  const r=ASIST_YA?{ok:true,d:{estado:'pendiente_pago'}}
+    :await rpc('tribbi_unirme',{p_slug:ED,p_invitacion:INV||null,p_acepto:true,p_nombre:nombre||null,p_whatsapp:wa||null});
+  if(!r.ok){b.disabled=false;
+    if(r.d.error==='sesion'||r.d.error==='correo'){borrarSesion();abrirLogin();return}
+    if(r.d.error==='datos'){const f=r.d.faltan||[];irPaso(3);if(f.includes('nombre'))$('#campoNombre').hidden=false;if(f.includes('whatsapp'))$('#campoWa').hidden=false;$('#err3').textContent='Completa tus datos para seguir.';return}
+    err.textContent=r.d.error==='falta_sql'?'Falta correr 14_unirme_con_petzid.sql en Supabase.':(r.d.mensaje||'No se pudo inscribir. Intenta de nuevo.');return}
+  ASIST_YA=true;   // ya quedó inscrito: si cierra el pago y vuelve a intentar, no se inscribe dos veces
+  if(ZONAS&&$('#uLugar')&&leerEntrega().dir){   // la dirección y el lugar (de ahí sale el precio del envío)
+    const d=leerEntrega(),g=await rpc('tribbi_guardar_entrega',{p_slug:ED,p_lugar:d.lugar,p_zona:d.zona,p_direccion:d.dir,p_ubicacion:d.ubic});
+    if(!g.ok){
+      b.disabled=false;msgPaso4='';
+      if(ASIST_YA){irPaso(3);$('#err3').textContent=g.d.mensaje||'No se pudo guardar tu dirección.';return}
+      const y=await rpc('tribbi_yo',conQuien({p_slug:ED}));if(y.ok)yo=y.d;abrirEnPaso=3;renderMe(false);return;
+    }
+    miEnt=g.d;ponerEnvio(miEnt.envio_q);
+  }
+  const extrasLocales=masc&&masc.local?(masc.extra||[]).slice():[];   // las otras mascotas que eligió en el paso 2
+  if(masc&&masc.local&&masc.elegida)await rpc('tribbi_elegir_mascota',{p_slug:ED,p_uid:masc.elegida});   // la mascota que eligió antes de inscribirse
+  if(masc&&masc.local&&!masc.mascotas.length&&masc.manual&&masc.manual.nombre){   // la mascota sin PetzID
+    const mm=masc.manual,g=await rpc('tribbi_mascota_manual',{p_slug:ED,p_nombre:mm.nombre,p_especie:mm.especie||null,p_foto:mm.foto||null,p_descripcion:mm.descripcion||null});
+    if(g.ok){masc.manual=g.d.manual||mm;masc.local=false}
+  }
+  if(extrasLocales.length){
+    const quedan=[];
+    for(const x of extrasLocales){
+      const g=await rpc('tribbi_mascota_agregar',Object.assign({p_slug:ED},x.uid?{p_uid:x.uid}:{p_nombre:x.manual.nombre,p_especie:x.manual.especie||null}));
+      if(g.ok){if(yo)yo.familia=g.d.familia}else if(g.d.error!=='repetida')quedan.push(x);
+    }
+    if(masc){masc.extra=quedan;masc.local=masc.local||quedan.length>0}
+    if(quedan.length){b.disabled=false;err.textContent=`No se pudo inscribir a ${quedan.map(x=>x.uid?((masc.mascotas.find(m=>m.uid===x.uid)||{}).nombre||'una mascota'):x.manual.nombre).join(', ')}. Intenta de nuevo.`;return}
+  }
+  if(!(don&&don.mi&&don.mi.dona_a))await subirIdeasPend();   // ideas de regalo escritas en el paso 2 (con donación no hacen falta)
+  if(don&&don.local&&don.mi.dona_a){   // regalo o donación, elegido en el paso 2
+    const g=await rpc('tribbi_mi_donacion',{p_slug:ED,p_dona_a:don.mi.dona_a});
+    if(g.ok)don=g.d;
+  }
+  if(r.d.estado==='pagada'){await showMe();return}
+  await pagar(b,err);
+}
+/* ── Pago dentro de la página ──
+   El formulario de Recurrente se abre aquí mismo (iframe con ?embed=true), debajo del botón: la persona no sale de PetMi.
+   Es lo mismo que hace la librería oficial recurrente-checkout 0.0.5, escrito aquí para no depender de otro archivo
+   (y para poder cerrarlo y volver a abrirlo: la librería no lo permite).
+   Al aprobarse se pasa por /api/tribbi-pago?accion=volver (confirma el cobro) y regresa con ?pago=ok / ?dona=ok.
+   El webhook de Recurrente también lo confirma. Si el formulario no carga, hay un enlace para abrir la página de Recurrente. */
+let peFila=null,peEscucha=null;
+function pagoEnPagina(d,tipo,boton){
+  const sep=base().includes('?')?'&':'?';
+  const volver=d.volver||(base()+sep+(tipo==='donacion'?'dona=pendiente':'pago=pendiente'));
+  cerrarPagoEnPagina();
+  const url=d.url+(d.url.includes('?')?'&':'?')+'embed=true';
+  const caja=document.createElement('div');caja.id='pagoEmbed';caja.className='pago-embed';
+  caja.innerHTML=`<div class="pe-head"><b>🔒 Pago seguro</b><span>Procesado por Recurrente</span></div>
+    <div id="peCont"><iframe id="peFrame" title="Pago con tarjeta" allow="payment"></iframe></div>
+    <p class="msg" id="peMsg" role="status"></p>
+    <p class="tiny pe-pie">¿No carga? <a href="${esc(d.url)}">Abrir el pago en otra página</a></p>`;
+  // Se esconde solo el botón de pagar. La fila de abajo ("← Atrás") se queda donde siempre, debajo del pago.
+  peFila=boton||null;
+  const ancla=boton?(boton.closest('.nav-pasos')||boton.closest('.fila')||boton):null;
+  if(ancla){ancla.before(caja);boton.hidden=true}else{const c=$('#unirCard')||$('#meView');(c||document.body).appendChild(caja)}
+  $('#peFrame').src=url;
+  const msg=(t,mal)=>{const m=$('#peMsg');if(m){m.className='msg'+(mal?' bad':'');m.textContent=t||''}};
+  peEscucha=ev=>{
+    if(ev.origin!=='https://app.recurrente.com'||!ev.data)return;
+    const t=ev.data.type;
+    if(t==='recurrente-plugin:payment-success'){msg('¡Pago aprobado! Un momento…');location.href=volver}
+    else if(t==='recurrente-plugin:payment-in-progress'){msg('Tu pago está en proceso. Un momento…');location.href=volver}
+    else if(t==='recurrente-plugin:payment-failed')msg(ev.data.error||ev.data.notice||'El pago no se pudo completar. Revisa los datos de tu tarjeta o intenta con otra.',true);
+  };
+  window.addEventListener('message',peEscucha);
+  caja.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+}
+function cerrarPagoEnPagina(){
+  if(peEscucha){window.removeEventListener('message',peEscucha);peEscucha=null}
+  const v=$('#pagoEmbed');if(v)v.remove();
+  if(peFila){peFila.hidden=false;peFila=null}
+}
+async function pagar(b,err){
+  b=b instanceof HTMLElement?b:$('#pagarBtn');err=err||$('#inscErr');
+  if(ZONAS&&miEnt&&!miEnt.tiene_direccion&&b&&b.id==='pagarBtn'){if(err)err.textContent='Primero escribe tu dirección de entrega (abajo).';const c=$('#entregaCard');if(c)c.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});return}
+  if(b)b.disabled=true;if(err)err.textContent='';
+  const tk=await token();if(!tk){abrirLogin();return}
+  try{
+    const r=await fetch(CONFIG.pagoApi,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tk},body:JSON.stringify({edicion:ED})});
+    let d={};try{d=await r.json()}catch(e){}
+    if(r.ok&&d.url){if(b)b.disabled=false;pagoEnPagina(d,'intercambio',b);return}
+    if(err)err.textContent=r.status===404?'El pago en línea todavía no está activado. Ya quedaste inscrito: vuelve pronto para pagar.':(d.mensaje||'No se pudo abrir el pago. Intenta de nuevo.');
+  }catch(e){if(err)err.textContent='Sin conexión. Revisa tu internet e intenta de nuevo.'}
+  if(b)b.disabled=false;
+  const yo2=await rpc('tribbi_yo',conQuien({p_slug:ED}));
+  if(yo2.ok){
+    const m=err&&err.textContent,estaba=ASIST_YA;yo=yo2.d;
+    if(estaba&&$('#unirCard')){if(m&&err)err.textContent=m;return}   // ya estaba en el paso 4: se queda ahí con el mensaje
+    msgPaso4=m||'';abrirEnPaso=4;renderMe(false);
+  }
+}
+/* Al volver de Recurrente: el pago se confirma por detrás (el aviso de Recurrente llega a la función de Vercel). Se revisa unas veces. */
+async function esperarPago(){
+  const msg=()=>$('#pagoMsg');if(msg())msg().textContent='Confirmando tu pago…';
+  for(let n=0;n<10;n++){
+    await new Promise(r=>setTimeout(r,3000));
+    const r=await rpc('tribbi_yo',conQuien({p_slug:ED}));
+    if(r.ok&&r.d.inscripcion&&r.d.inscripcion.estado==='pagada'&&!(r.d.familia||[]).some(f=>f.estado==='pendiente_pago')){yo=r.d;recienPagado=true;history.replaceState(null,'',base());renderMe(true);confetti();return}
+  }
+  if(msg())msg().textContent='Tu pago todavía no aparece. Si ya pagaste, recarga la página en unos minutos.';
+}
+async function confirmarRecibido(){
+  const r=await rpc('tribbi_confirmar_recibido',{p_slug:ED});
+  if(r.ok){const y=await rpc('tribbi_yo',conQuien({p_slug:ED}));if(y.ok){yo=y.d;renderMe(false);confetti()}}
+  else alert(r.d.mensaje||'No se pudo confirmar. Intenta de nuevo.');
+}
+
+/* ── Tu mascota: se elige de PetzID (mismo correo), con foto y descripción. Solo después de pagar. ── */
+const fotoOk=u=>typeof u==='string'&&/^https:\/\/[A-Za-z0-9.\-]+\/[^\s"'<>()]*$/.test(u);
+const emojiDe=m=>/gato/i.test((m&&m.especie)||'')?'🐱':'🐶';
+const subtitulo=m=>[m.especie,m.raza].filter(x=>x&&String(x).trim()).map(esc).join(' · ');
+function fotoHTML(m){return fotoOk(m.foto)?`<img src="${esc(m.foto)}" alt="" loading="lazy" onerror="this.replaceWith(document.createTextNode('${emojiDe(m)}'))">`:emojiDe(m)}
+function amigoMascotaHTML(m){
+  return `<div class="amigo-masc"><span class="ft">${fotoHTML(m)}</span><span><small>Le regalas a</small><b>${esc(m.nombre)}</b><small>${subtitulo(m)}</small></span></div>`
+    +(m.descripcion?`<p class="amigo-desc">“${esc(m.descripcion)}”</p>`:'');
+}
+let masc=null,fotoPara=null,editandoDesc=false;
+const mascDestino=()=>$('#mascPre')||$('#mascBox');
+/* Antes de inscribirse se leen sus mascotas de PetzID (tribbi_mis_mascotas) y la elección se guarda al unirse.
+   Ya inscrito, se usa tribbi_mi_mascota / tribbi_elegir_mascota de este intercambio. */
+async function cargarMascota(){
+  const i=yo&&yo.inscripcion,inscrito=!!i&&!['cancelada','excluida'].includes(i.estado);
+  const r=inscrito?await rpc('tribbi_mi_mascota',conQuien({p_slug:ED})):await rpc('tribbi_mis_mascotas',{});
+  if(!r.ok||!r.d||!Array.isArray(r.d.mascotas)){if(!inscrito){const d=$('#mascPre');if(d)d.innerHTML=''}else $('#mascSec').hidden=true;return}
+  masc=inscrito?Object.assign({local:false},r.d):{local:true,extra:(masc&&masc.local&&masc.extra)||[],correo:(ses&&ses.email)||'',elegida:(masc&&masc.local&&masc.elegida)||null,puede_cambiar:true,mascotas:r.d.mascotas,
+    manual:(masc&&masc.local&&masc.manual)||{}};
+  masc.manual=masc.manual||{};manEdit=false;
+  editandoDesc=false;
+  if(!masc.elegida&&masc.puede_cambiar&&masc.mascotas.length===1&&!(masc.manual&&masc.manual.nombre)&&!(masc.ocupadas||[]).includes(masc.mascotas[0].uid)){await elegir(masc.mascotas[0].uid,true);return}
+  pintarMascota();
+}
+/* ── Lista de deseos en el paso 2 (con "Un regalo") ──
+   Lo escrito se guarda en este navegador y se sube a la lista de ideas al inscribirse (tribbi_idea_agregar).
+   Si en ese momento no se pudo (por ejemplo, la inscripción aún no está pagada), se vuelve a intentar al pagar. */
+const IDEAS_K=()=>'tribbi_ideas_pend_'+ED;
+const ideasPend=()=>{try{const a=JSON.parse(store.get(IDEAS_K())||'[]');return Array.isArray(a)?a.filter(x=>typeof x==='string'):[]}catch(e){return []}};
+const ponerIdeasPend=a=>{if(a.length)store.set(IDEAS_K(),JSON.stringify(a.slice(0,10)));else store.del(IDEAS_K())};
+function pintarIdeasPre(){
+  const box=$('#ideasPre');if(!box)return;
+  const dona=document.querySelector('#donaPre input[name=donaTipo][value=donacion]');
+  if((dona&&dona.checked)||(don&&don.mi&&don.mi.dona_a)){box.innerHTML='';return}   // pidió donación: no hay regalo que pedir
+  const ya=(yo&&yo.mis_ideas)||[],pend=ideasPend();
+  const li=ya.map(w=>`<li><span>${esc(w.texto)}</span></li>`).join('')
+    +pend.map((t,k)=>`<li><span>${esc(t)}</span><button class="icon-btn" type="button" data-idea-quitar="${k}" aria-label="Quitar idea">×</button></li>`).join('');
+  box.innerHTML=`<div class="ideas-pre"><h3>🎁 ¿Qué te gustaría recibir?</h3>
+    <p class="tiny" style="margin:4px 0 0">Opcional. Tu amigo secreto lo verá al descubrirte. Puede ser para ti o para tu mascota.${extrasAsist().length?' Estas ideas son para tu primera mascota: las de las demás las agregas después de pagar, en su pestaña.':''}</p>
+    <div class="wish-form"><input class="field" id="ideaPreIn" maxlength="120" autocomplete="off" placeholder="Ej. collar talla M, juguete que suene, premios sin pollo" aria-label="Idea de regalo">
+      <button class="small-btn" type="button" id="ideaPreAdd">Agregar</button></div>
+    ${li?`<ul class="wishes">${li}</ul>`:''}</div>`;
+}
+function agregarIdeaPre(){
+  const i=$('#ideaPreIn');if(!i)return;const v=i.value.trim().replace(/\s+/g,' ').slice(0,120);if(!v){i.focus();return}
+  const a=ideasPend();if(a.length>=10)return;a.push(v);ponerIdeasPend(a);pintarIdeasPre();const n=$('#ideaPreIn');if(n)n.focus();
+}
+document.addEventListener('click',e=>{
+  if(e.target.id==='ideaPreAdd'){agregarIdeaPre();return}
+  const q=e.target.closest('[data-idea-quitar]');if(q){const a=ideasPend();a.splice(Number(q.dataset.ideaQuitar),1);ponerIdeasPend(a);pintarIdeasPre()}
+});
+document.addEventListener('keydown',e=>{if(e.target.id==='ideaPreIn'&&e.key==='Enter'){e.preventDefault();agregarIdeaPre()}});
+async function subirIdeasPend(){
+  const a=ideasPend();if(!a.length)return;
+  const quedan=[];
+  for(const t of a){const r=await rpc('tribbi_idea_agregar',{p_slug:ED,p_texto:t});if(r.ok){if(yo&&r.d.ideas&&!QUIEN)yo.mis_ideas=r.d.ideas}else quedan.push(t)}
+  ponerIdeasPend(quedan);
+}
+/* ── Mascota sin PetzID: se escriben sus datos aquí (se guardan en la inscripción, 23_mascota_sin_petzid.sql). No se crea nada en PetzID. ── */
+let manEdit=false;
+const ESPECIES=[['Perro','🐶 Perro'],['Gato','🐱 Gato'],['Otro','🐾 Otro']];
+const manVer=()=>!!masc&&(!masc.puede_cambiar||(!masc.local&&!!(masc.manual||{}).nombre&&!manEdit));
+function manualHTML(){
+  const mm=masc.manual||{};
+  if(manVer())return `<div class="man-ver">${mm.nombre?amigoMascotaHTML(mm).replace('Le regalas a','Participa'):'<p class="tiny">Sin datos de la mascota.</p>'}
+    ${masc.puede_cambiar?`<button class="link-btn" type="button" data-man-editar style="padding:0;margin-top:6px">Editar datos de ${esc(mm.nombre)}</button>`:''}</div>`;
+  return `<div class="man-form">
+    <label class="lb" for="manNom">Nombre de tu mascota</label>
+    <input class="field" id="manNom" maxlength="40" autocomplete="off" value="${esc(mm.nombre||'')}" placeholder="Ej. Luna">
+    <span class="lb" style="font-weight:700;font-size:15px;margin-top:6px">¿Qué es?</span>
+    <div class="man-esp" role="radiogroup" aria-label="Qué es tu mascota">${ESPECIES.map(([v,t])=>`<label><input type="radio" name="manEsp" value="${v}" ${(mm.especie||'Perro')===v?'checked':''}> ${t}</label>`).join('')}</div>
+    <div class="man-foto"><span class="ft">${fotoHTML(mm)}</span><span><span class="tiny" style="display:block;margin-bottom:4px">📷 Foto (opcional)</span>
+      <button class="small-btn alt" type="button" data-man-foto>${mm.foto?'Cambiar foto':'Agregar foto'}</button></span></div>
+    <label class="lb" for="manDesc">✨ Datos curiosos (opcional)</label>
+    <textarea class="field" id="manDesc" maxlength="300" placeholder="Ej. Es una perrita mayor y tranquila, talla M, le encantan los peluches que suenan y es alérgica al pollo.">${esc(mm.descripcion||'')}</textarea>
+    ${masc.local?'':`<div class="fila" style="display:flex;gap:10px;align-items:center;margin-top:6px"><button class="small-btn alt" type="button" id="manGuardar">Guardar</button>${mm.nombre?'<button class="link-btn" type="button" data-man-cancelar>Cancelar</button>':''}</div>`}
+    <p class="tiny" style="margin:4px 0 0">¿Quieres que tenga su perfil de PetzID? <a href="${REGISTRO_PETZID}" target="_blank" rel="noopener">Créale su PetzID</a> (opcional).</p></div>`;
+}
+function leerManual(){
+  const n=$('#manNom');if(!n)return masc&&masc.manual||{};
+  const e=document.querySelector('input[name=manEsp]:checked'),d=$('#manDesc');
+  masc.manual=Object.assign({},masc.manual,{nombre:n.value.trim(),especie:e?e.value:'Perro',descripcion:d?d.value.trim():''});
+  return masc.manual;
+}
+async function guardarManual(){
+  const mm=leerManual();
+  if(!mm.nombre){mascErr('Escribe el nombre de tu mascota.');const n=$('#manNom');if(n)n.focus();return false}
+  if(masc.local)return true;
+  const b=$('#manGuardar');if(b){b.disabled=true;b.textContent='Guardando…'}
+  const r=await rpc('tribbi_mascota_manual',conQuien({p_slug:ED,p_nombre:mm.nombre,p_especie:mm.especie||null,p_foto:mm.foto||null,p_descripcion:mm.descripcion||null}));
+  if(!r.ok){if(b){b.disabled=false;b.textContent='Guardar'}mascErr(r.d.error==='falta_sql'?'Falta correr 23_mascota_sin_petzid.sql en Supabase.':(r.d.mensaje||'No se pudo guardar. Intenta de nuevo.'));return false}
+  masc.manual=r.d.manual||mm;manEdit=false;pintarMascota();return true;
+}
+document.addEventListener('input',e=>{if(['manNom','manDesc'].includes(e.target.id)&&masc){leerManual();const x=$('#err2');if(x)x.textContent='';mascErr('')}});
+document.addEventListener('change',e=>{if(e.target.name==='manEsp'&&masc){leerManual();const ft=document.querySelector('.man-foto .ft');if(ft&&!masc.manual.foto)ft.innerHTML=fotoHTML(masc.manual)}});
+document.addEventListener('click',async e=>{
+  if(e.target.closest('[data-man-editar]')){manEdit=true;pintarMascota();const n=$('#manNom');if(n)n.focus();return}
+  if(e.target.closest('[data-man-cancelar]')){manEdit=false;cargarMascota();return}
+  if(e.target.id==='manGuardar'){await guardarManual();return}
+  if(e.target.closest('[data-man-foto]')){leerManual();fotoPara='__manual';$('#fotoIn').value='';$('#fotoIn').click()}
+});
+let mascMasAbierto=false;
+function pintarMascota(){
+  const dest=mascDestino();if(!dest||!masc)return;
+  if(dest.id==='mascBox')$('#mascSec').hidden=false;
+  if(DONA_EL&&dest.contains(DONA_EL))$('#mineSec').insertBefore(DONA_EL,$('#mineSec').firstChild);
+  const asist=dest.id==='mascPre',ex=asist?extrasAsist():[],exUids=ex.map(x=>x.uid).filter(Boolean),ocup=asist?[]:(masc.ocupadas||[]);
+  // Una mascota adicional escrita a mano (sin PetzID) se ve con su formulario, aunque la persona tenga otras en PetzID
+  const soloManual=!asist&&!masc.elegida&&!!(masc.manual&&masc.manual.nombre);
+  const lista=soloManual?[]:masc.mascotas.filter(m=>!ocup.includes(m.uid)),el=lista.find(m=>m.uid===masc.elegida);
+  const elegidas=asist&&el?[el.nombre].concat(lista.filter(m=>exUids.includes(m.uid)).map(m=>m.nombre)):[];
+  let txt;
+  if(!lista.length)txt=manVer()?'Tu amigo secreto la verá al descubrirte.':'<b>Cuéntanos de tu mascota.</b> Tu amigo secreto verá su nombre, su foto y sus datos curiosos al descubrirte, para elegirle su regalo.';
+  else if(!masc.puede_cambiar)txt='Tu amigo secreto ya la descubrió.';
+  else if(!el)txt=asist&&lista.length>1?`<b>Tienes ${lista.length} mascotas en PetzID. ¿Quién participa en el intercambio?</b> Toca a cada una que quieres inscribir: puedes elegir varias.`
+    :`<b>Tienes ${lista.length} mascotas en PetzID. ¿Quién participa en el intercambio?</b> Tócala para elegirla.`;
+  else if(asist&&lista.length>1)txt=`<b>Participa${elegidas.length>1?'n':''} ${esc(elegidas.join(', ').replace(/, ([^,]*)$/,' y $1'))}.</b> Toca otra para sumarla (cada una paga su envío) o tócala de nuevo para quitarla.`;
+  else txt=lista.length>1?`<b>Participa ${esc(el.nombre)}.</b> Si prefieres a otra de tus mascotas, tócala.`:`<b>Participa ${esc(el.nombre)}.</b> Tu amigo secreto verá su foto y sus datos curiosos al descubrirte.`;
+  let h=`<p class="hint" style="margin:10px 0 0">${txt}</p><div class="mascotas">`;
+  if(!lista.length)h+=manualHTML();
+  h+=lista.filter(m=>masc.puede_cambiar||m.uid===masc.elegida).map(m=>{
+    const si=m.uid===masc.elegida||exUids.includes(m.uid);
+    return `<div class="masc" aria-pressed="${si}">
+      <button class="elegir" type="button" data-uid="${esc(m.uid)}" ${masc.puede_cambiar?'':'disabled'} aria-label="${si?'Participa':'Elegir a'} ${esc(m.nombre)}">
+        <span class="ft">${fotoHTML(m)}</span><span class="nm">${esc(m.nombre)}</span><span class="sb">${subtitulo(m)}</span>
+        ${m.tiene_foto?'':'<span class="sinfoto">Sin foto</span>'}</button>
+      ${si?'<span class="sel">Participa ✓</span>':''}
+      ${si?'':`<button class="foto-btn" type="button" data-foto="${esc(m.uid)}">📷 ${m.tiene_foto?'Actualizar foto':'Agregar foto'}</button>`}</div>`}).join('');
+  // Ya inscrito: foto y datos curiosos dentro de "Mi perfil" (cerrado). Después del sorteo ya están dentro del "Mi perfil" grande: no se repite.
+  const plegado=dest.id==='mascBox'&&$('#perfilDet').hidden;
+  if(plegado)h+=`<div id="donaSlot"></div>`;
+  if(el){
+    if(plegado)h+=`<details class="masc-mas" id="mascMas" ${editandoDesc||mascMasAbierto?'open':''}><summary><span>👤 Mi perfil</span><small>Cambiar foto y datos curiosos de ${esc(el.nombre)}</small></summary>`;
+    h+=`<div class="pregunta"><span>📷 ${el.tiene_foto?`¿Quieres actualizar la foto de ${esc(el.nombre)}?`:`${esc(el.nombre)} no tiene foto. ¿Le agregas una?`}</span>
+      <button class="small-btn alt" type="button" data-foto="${esc(el.uid)}">${el.tiene_foto?'Actualizar foto':'Agregar foto'}</button></div>`;
+    h+=`<div class="curioso"><b>✨ Datos curiosos de ${esc(el.nombre)}</b>`
+      +(editandoDesc?`<label for="descIn" class="tiny" style="margin:6px 0 4px">Un dato curioso, su historia, su talla, lo que le encanta…</label>
+        <textarea class="field" id="descIn" maxlength="300" placeholder="Ej. Es una perrita mayor y tranquila, talla M, le encantan los peluches que suenan y es alérgica al pollo.">${esc(el.descripcion||'')}</textarea>
+        <div class="fila" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:6px;flex-wrap:wrap"><span class="tiny" id="descCuenta"></span>
+        <span><button class="link-btn" type="button" data-desc-cancelar>Cancelar</button> <button class="small-btn alt" id="descGuardar" type="button">Guardar</button></span></div>
+        <p class="tiny" style="margin:4px 0 0">Se actualiza también en su perfil de PetzID.</p>`
+      :`<p class="${el.descripcion?'':'vacio'}">${el.descripcion?esc(el.descripcion):'Todavía no tiene datos curiosos.'}</p>
+        <button class="link-btn" type="button" data-desc-editar style="padding:0">${el.descripcion?'¿Quieres actualizarlos?':'¿Quieres agregarlos?'}</button>`)
+      +`</div>`;
+    if(plegado)h+=`</details>`;
+  }
+  h+=`</div>`;
+  if(asist&&masc.puede_cambiar&&(el||lista.length===0))h+=extrasHTML();
+  h+=`<p class="msg bad" id="mascErr" role="alert"></p>`;
+  dest.innerHTML=h;
+  const slot=$('#donaSlot');if(slot&&DONA_EL)slot.appendChild(DONA_EL);   // regalo o donación, justo debajo de la foto
+  const mm=$('#mascMas');if(mm)mm.addEventListener('toggle',()=>{mascMasAbierto=mm.open});
+  const t=$('#descIn');if(t){const cnt=()=>{$('#descCuenta').textContent=`${t.value.length}/300`};t.addEventListener('input',cnt);cnt();t.focus()}
+}
+const mascErr=m=>{const e=$('#mascErr');if(e)e.textContent=m||''};
+document.addEventListener('click',async e=>{
+  if(e.target.closest('[data-desc-editar]')){editandoDesc=true;pintarMascota();return}
+  if(e.target.closest('[data-desc-cancelar]')){editandoDesc=false;pintarMascota();return}
+  if(e.target.id==='descGuardar'){
+    const b=e.target,uid=masc&&masc.elegida;if(!uid)return;mascErr('');
+    b.disabled=true;b.textContent='Guardando…';
+    const r=await rpc('tribbi_mascota_descripcion',{p_uid:uid,p_texto:$('#descIn').value});
+    if(!r.ok){b.disabled=false;b.textContent='Guardar';mascErr(r.d.mensaje||'No se pudo guardar. Intenta de nuevo.');return}
+    const m=masc.mascotas.find(x=>x.uid===uid);if(m)m.descripcion=r.d.mascota?r.d.mascota.descripcion:$('#descIn').value.trim();
+    editandoDesc=false;pintarMascota();return;
+  }
+  if(!e.target.closest('.mascotas'))return;
+  const f=e.target.closest('[data-foto]');if(f){fotoPara=f.dataset.foto;$('#fotoIn').value='';$('#fotoIn').click();return}
+  const b=e.target.closest('[data-uid]');if(!b||b.disabled||!masc)return;
+  if(b.closest('#mascPre')&&masc.elegida){await tocarAsist(b.dataset.uid);return}   // paso 2: se pueden elegir varias
+  if(b.dataset.uid!==masc.elegida)elegir(b.dataset.uid);
+});
+async function elegir(uid,sola){
+  editandoDesc=false;{const e2=$('#err2');if(e2)e2.textContent=''}
+  if(masc.local){masc.elegida=uid;pintarMascota();return}
+  const r=await rpc('tribbi_elegir_mascota',conQuien({p_slug:ED,p_uid:uid}));
+  if(r.ok){masc.elegida=uid;pintarMascota();return}
+  pintarMascota();if(!sola)mascErr(r.d.mensaje||'No se pudo elegir. Intenta de nuevo.');
+}
+/* Achica la foto en el celular (máximo 800 px, como en PetzID) y la devuelve en base64 */
+async function achicar(archivo,max){max=max||800;
+  let img=null;
+  try{img=await createImageBitmap(archivo)}catch(e){img=await new Promise(res=>{const i=new Image();i.onload=()=>res(i);i.onerror=()=>res(null);i.src=URL.createObjectURL(archivo)})}
+  if(!img)return null;
+  const k=Math.min(1,max/Math.max(img.width,img.height)),cv=document.createElement('canvas');
+  cv.width=Math.round(img.width*k);cv.height=Math.round(img.height*k);cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);
+  return cv.toDataURL('image/jpeg',.8).split(',')[1];
+}
+$('#fotoIn').addEventListener('change',async e=>{
+  const archivo=e.target.files&&e.target.files[0],uid=fotoPara;if(!archivo||!uid)return;mascErr('');
+  if(!/^image\//.test(archivo.type||'')){mascErr('Elige una foto (JPG o PNG).');return}
+  document.querySelectorAll(uid==='__manual'?'[data-man-foto]':`[data-foto="${CSS.escape(uid)}"]`).forEach(btn=>{btn.disabled=true;btn.textContent='Subiendo foto…'});
+  const fin=m=>{pintarMascota();mascErr(m)};
+  const b64=await achicar(archivo);if(!b64)return fin('No pudimos leer esa foto. Prueba con otra.');
+  let url=null;
+  for(const espera of [0,1200,2500]){   // la red del celular a veces falla en el primer intento
+    if(espera)await new Promise(r=>setTimeout(r,espera));
+    try{const r=await fetch('/api/subir-foto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({photoBase64:b64,mimeType:'image/jpeg',fileName:'mascota_'+Date.now()+'.jpg'})});
+      const d=await r.json();if(d&&d.ok&&d.url){url=d.url;break}}catch(_){}
+  }
+  if(!url)return fin('No pudimos subir la foto. Revisa tu conexión e intenta de nuevo.');
+  if(uid==='__manual'){   // mascota sin PetzID: la foto va con sus datos (ya inscrito se guarda al momento)
+    masc.manual=Object.assign({},masc.manual,{foto:url});
+    if(masc.local||manEdit||!masc.manual.nombre){pintarMascota();return}
+    const g=await rpc('tribbi_mascota_manual',conQuien({p_slug:ED,p_nombre:masc.manual.nombre,p_especie:masc.manual.especie||null,p_foto:url,p_descripcion:masc.manual.descripcion||null}));
+    if(g.ok)masc.manual=g.d.manual||masc.manual;
+    return fin(g.ok?'':(g.d.mensaje||'No se pudo guardar la foto.'));
+  }
+  const r=await rpc('tribbi_mascota_foto',{p_uid:uid,p_url:url});
+  if(!r.ok)return fin(r.d.mensaje||'No se pudo guardar la foto.');
+  const m=masc.mascotas.find(x=>x.uid===uid);if(m){m.foto=(r.d.mascota&&r.d.mascota.foto)||url;m.tiene_foto=true}
+  fin('');
+});
+
+/* Tarjeta para raspar: el nombre NO está en la página hasta que se raspa */
+let scratchDone=false,pedido=null;
+function pedirAmigo(){
+  if(yo.amigo)return Promise.resolve(true);
+  if(pedido)return pedido;
+  pedido=rpc('tribbi_revelar',conQuien({p_slug:ED})).then(r=>{
+    pedido=null;
+    if(r.ok&&r.d.amigo){yo.amigo=r.d.amigo;$('#secretName').textContent=r.d.amigo.nombre;return true}
+    const e=$('#scratchErr');e.hidden=false;e.textContent=r.d.error==='sesion'?'Tu sesión venció. Sal y vuelve a entrar.':(r.d.mensaje||'No se pudo abrir la tarjeta. Intenta de nuevo.');
+    return false;
+  });
+  return pedido;
+}
+async function setupScratch(abierta){
+  const cv=$('#scratchCv');cv.classList.toggle('gone',abierta);scratchDone=abierta;
+  if(abierta||!cv.getContext)return;
+  try{await document.fonts.ready}catch(e){}
+  const box=$('#scratch').getBoundingClientRect(),dpr=window.devicePixelRatio||1;
+  cv.width=Math.round(box.width*dpr);cv.height=Math.round(box.height*dpr);
+  const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.globalCompositeOperation='source-over';
+  const w=box.width,h=box.height,g=ctx.createLinearGradient(0,0,w,h);
+  g.addColorStop(0,'#D9A12E');g.addColorStop(.5,'#F7D982');g.addColorStop(1,'#C98F1F');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
+  ctx.fillStyle='rgba(255,255,255,.55)';for(let k=0;k<90;k++){ctx.beginPath();ctx.arc(Math.random()*w,Math.random()*h,Math.random()*2+.5,0,7);ctx.fill()}
+  ctx.fillStyle='#6B4300';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.font='600 22px Fredoka, sans-serif';ctx.fillText('Raspa aquí ✨',w/2,h/2-10);
+  ctx.font='400 15px Fredoka, sans-serif';ctx.fillText('con el dedo o el mouse',w/2,h/2+16);
+  ctx.globalCompositeOperation='destination-out';ctx.lineWidth=40;ctx.lineCap='round';ctx.lineJoin='round';
+  let down=false,last=null,moves=0;
+  const pos=e=>{const b=cv.getBoundingClientRect();return {x:e.clientX-b.left,y:e.clientY-b.top}};
+  const stroke=p=>{const a=last||{x:p.x+.1,y:p.y};ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(p.x,p.y);ctx.stroke();last=p;if(++moves%6===0)check()};
+  cv.onpointerdown=e=>{if(scratchDone)return;pedirAmigo();down=true;last=null;try{cv.setPointerCapture(e.pointerId)}catch(_){}stroke(pos(e))};
+  cv.onpointermove=e=>{if(down&&!scratchDone)stroke(pos(e))};
+  cv.onpointerup=cv.onpointercancel=()=>{down=false;last=null;check()};
+  function check(){
+    if(scratchDone)return;
+    const d=ctx.getImageData(0,0,cv.width,cv.height).data;let c=0,t=0;
+    for(let k=3;k<d.length;k+=64){t++;if(d[k]<20)c++}
+    if(t&&c/t>.45)reveal();
+  }
+}
+async function reveal(){
+  if(scratchDone)return;scratchDone=true;
+  const ok=await pedirAmigo();if(!ok){scratchDone=false;return}
+  $('#scratchCv').classList.add('gone');$('#revealBtn').hidden=true;confetti();renderMe(false);cargarDonacion();
+}
+$('#revealBtn').onclick=()=>reveal();
+function confetti(){
+  if(reduced)return;
+  const c=document.createElement('div');c.className='confetti';c.setAttribute('aria-hidden','true');
+  const cols=['#D7263D','#F2B33D','#1F8A5B','#2F7FC1','#fff'];
+  c.innerHTML=Array.from({length:60},(_,i)=>`<i style="left:${Math.random()*100}%;background:${cols[i%5]};animation-delay:${Math.random()*.5}s;animation-duration:${1.4+Math.random()}s"></i>`).join('');
+  document.body.appendChild(c);setTimeout(()=>c.remove(),3200);
+}
+
+/* Después del sorteo: primero el amigo secreto, luego las instrucciones, y lo mío (mascota, entrega, lo que quiero recibir) dentro de "Mi perfil" */
+function ordenarMe(verAmigo){
+  const det=$('#perfilDet'),cont=$('#perfilCont');
+  const mios=['entregaCard','mascSec','mineSec'].map(id=>$('#'+id));
+  // Antes del sorteo (ya pagó): confirmación, su mascota, lo que quiere recibir, su entrega y el cupón
+  const orden=verAmigo?['famTabs','amigoBox','estado','cuponBox','perfilDet','ayudaBox']:['estado','famTabs','amigoBox','mascSec','mineSec','entregaCard','cuponBox','perfilDet','ayudaBox'];
+  if(verAmigo)mios.forEach(el=>cont.appendChild(el));
+  let ref=$('#facts2');
+  orden.forEach(id=>{const el=$('#'+id);if(el&&el.previousElementSibling!==ref)ref.after(el);ref=el});
+  det.hidden=!verAmigo;
+}
+function abrirPerfilMio(){const d=$('#perfilDet');if(!d||d.hidden)return false;d.open=true;d.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});return true}
+
+/* ── Panel de PetMi: aviso por correo del sorteo (lo manda /api/tribbi-pago con Wix, de 20 en 20) ── */
+async function mandarAvisoSorteo(){
+  const m=$('#avisoMsg'),b=$('#avisoBtn');b.disabled=true;m.className='msg';m.textContent='Mandando correos…';
+  let total=0,fallidos=[],quedan=0;
+  try{
+    for(let vuelta=0;vuelta<30;vuelta++){
+      const tk=await token();if(!tk){borrarSesion();volverA='admin';abrirLogin();return}
+      const r=await fetch(CONFIG.pagoApi+'?accion=aviso_sorteo',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tk},body:JSON.stringify({slug:ED})});
+      let d={};try{d=await r.json()}catch(_){}
+      if(!r.ok||!d.ok){m.className='msg bad';m.textContent=d.mensaje||'No se pudo mandar el aviso. Intenta de nuevo.';b.disabled=false;return}
+      total+=d.enviados;fallidos=fallidos.concat(d.fallidos||[]);quedan=d.quedan;
+      m.textContent=`Mandando correos… ${total} enviados`;
+      if(!d.enviados||!d.quedan)break;   // sin avances (solo quedan correos que fallan) o ya no queda nadie
+    }
+    m.className=fallidos.length?'msg bad':'msg';
+    m.textContent=total||fallidos.length
+      ?`Aviso enviado a ${total} persona${total===1?'':'s'}.${fallidos.length?` No se pudo a: ${[...new Set(fallidos)].join(', ')}.`:''}`
+      :'Ya se les había avisado a todos los que entraron al sorteo.';
+  }catch(_){m.className='msg bad';m.textContent='Sin conexión. Intenta de nuevo.'}
+  b.disabled=false;
+}
+$('#avisoBtn').onclick=mandarAvisoSorteo;
+
+/* ── Panel de PetMi ── */
+const falloAdmin=(r,base)=>(r.d.error==='servidor'?base:(r.d.mensaje||base))+(r.d.detalle?` (${r.d.detalle})`:'');
+async function admin(fn,args){
+  const r=await rpc(fn,Object.assign({p_slug:ED},args||{}));
+  if(r.d.error==='sesion'){borrarSesion();volverA='admin';abrirLogin()}
+  return r;
+}
+async function showAdmin(){
+  const r=await admin('tribbi_admin_resumen');
+  if(!r.ok){if(r.d.error==='sesion')return;show('inicioView');$('#edErr').hidden=false;$('#edErr').className='msg bad';
+    $('#edErr').textContent=r.d.error==='admin'?'Esta cuenta no tiene acceso al panel. Corre 2_hacerme_admin.sql con tu correo.':falloAdmin(r,'No se pudo abrir el panel.');return}
+  show('adminView');pintarNums(r.d);
+  $('#inscritosBtn').click();   // la lista de inscritos se carga sola al abrir el panel
+}
+function pintarNums(d){
+  const items=[['pagadas','inscripciones pagadas'],['pendientes_pago','sin pagar'],['pagadas_sin_ideas','pagadas sin ideas'],['en_sorteo','en el sorteo'],
+    ['reveladas','ya descubrieron'],['recibidos_petmi','regalos en PetMi'],['entregados','regalos entregados'],['rescates','Ángeles de Rescate'],['confirmados','confirmaron recibido']];
+  $('#nums').innerHTML=items.map(([k,t])=>`<div><b>${Number(d[k]||0)}</b><span>${t}</span></div>`).join('');
+  $('#sortearBtn').textContent=d.en_sorteo?'Volver a sortear':'Hacer el sorteo';
+}
+$('#refrescar').onclick=async()=>{const r=await admin('tribbi_admin_resumen');if(r.ok)pintarNums(r.d)};
+$('#sortearBtn').onclick=async()=>{
+  const m=$('#sorteoMsg');
+  if(!confirm('¿Hacer el sorteo ahora? Entran solo las inscripciones pagadas con ideas.'))return;
+  m.className='msg';m.textContent='Sorteando…';
+  const r=await admin('tribbi_admin_sortear');
+  if(r.ok){m.textContent=`Listo: ${r.d.participantes} personas en el sorteo.${r.d.fuera?` ${r.d.fuera} pagaron pero no tenían ideas y quedaron fuera.`:''}`;$('#refrescar').click();mandarAvisoSorteo()}
+  else{m.className='msg bad';m.textContent=falloAdmin(r,'No se pudo hacer el sorteo.')}
+};
+document.querySelectorAll('[data-marcar]').forEach(b=>b.onclick=async()=>{
+  const c=$('#codigoIn').value.trim().toUpperCase(),m=$('#marcarMsg');
+  if(!c){m.className='msg bad';m.textContent='Escribe el código.';return}
+  const r=await admin('tribbi_admin_marcar',{p_codigo:c,p_accion:b.dataset.marcar});
+  m.className=r.ok?'msg':'msg bad';m.textContent=r.ok?`${c}: ${b.textContent.toLowerCase()} ✓`:falloAdmin(r,'No se pudo registrar.');
+  if(r.ok){$('#codigoIn').value='';$('#codigoIn').focus()}
+});
+$('#codigoIn').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();document.querySelector('[data-marcar="recibido"]').click()}});
+$('#sinRegaloBtn').onclick=async()=>{
+  const r=await admin('tribbi_admin_sin_regalo'),el=$('#sinRegalo');
+  if(!r.ok){el.innerHTML=`<p class="msg bad">${esc(falloAdmin(r,'No se pudo cargar.'))}</p>`;return}
+  const l=r.d.pendientes;
+  el.innerHTML=!l.length?'<p class="msg">Todos los regalos ya llegaron o tienen rescate. 🎉</p>':`<div class="scroll"><table><thead><tr><th>Recibe</th><th>Municipio</th><th>Regala</th><th>WhatsApp de quien regala</th><th></th></tr></thead><tbody>${
+    l.map(p=>`<tr><td>${esc(p.recibe_nombre)}<br><span class="tiny">${esc(p.recibe_codigo)}</span></td><td>${esc(p.recibe_municipio)}</td><td>${esc(p.da_nombre)}<br><span class="tiny">${esc(p.da_codigo)}</span></td>
+      <td class="nw"><a href="https://wa.me/${esc(String(p.da_whatsapp).replace(/\D/g,'').replace(/^(\d{8})$/,'502$1'))}" target="_blank" rel="noopener">${esc(p.da_whatsapp)}</a></td>
+      <td><button class="link-btn" data-rescate="${esc(p.recibe_codigo)}">Activar rescate</button></td></tr>`).join('')}</tbody></table></div>`;
+};
+$('#sinRegalo').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-rescate]');if(!b)return;
+  if(!confirm('¿Activar el Ángel de Rescate? PetMi enviará un regalo de respaldo a esta persona.'))return;
+  const r=await admin('tribbi_admin_rescate',{p_codigo_recibe:b.dataset.rescate});
+  if(r.ok){b.closest('tr').remove()}else alert(falloAdmin(r,'No se pudo activar.'));
+});
+let rutaTexto='';
+$('#rutaBtn').onclick=async()=>{
+  const r=await admin('tribbi_admin_ruta'),el=$('#ruta');
+  if(!r.ok){el.innerHTML=`<p class="msg bad">${esc(falloAdmin(r,'No se pudo cargar.'))}</p>`;return}
+  const l=r.d.entregas;$('#copiarRuta').hidden=!l.length;
+  rutaTexto=l.map((x,n)=>`${n+1}. ${x.tipo==='rescate'?'[RESCATE] ':''}${x.codigo} → ${x.nombre} (${x.whatsapp})\n${x.direccion}, ${x.zona?x.zona+', ':''}${x.municipio}`).join('\n\n');
+  el.innerHTML=!l.length?'<p class="msg">No hay entregas pendientes.</p>':`<div class="scroll"><table><thead><tr><th>Código</th><th>Para</th><th>Dirección</th><th>WhatsApp</th></tr></thead><tbody>${
+    l.map(x=>`<tr><td class="nw">${esc(x.codigo)}${x.tipo==='rescate'?'<br><span class="tiny">Rescate</span>':''}</td><td>${esc(x.nombre)}</td><td>${esc(x.direccion)}<br><span class="tiny">${esc([x.zona,x.municipio].filter(Boolean).join(', '))}</span></td><td class="nw">${esc(x.whatsapp)}</td></tr>`).join('')}</tbody></table></div>`;
+};
+$('#copiarRuta').onclick=async()=>{try{await navigator.clipboard.writeText(rutaTexto);$('#copiarRuta').textContent='Copiado ✓'}catch(e){prompt('Copia la ruta:',rutaTexto)}};
+/* Inscritos: quien no ha pagado va en rojo; las ideas de regalo se ven completas (24_admin_ideas.sql).
+   Sin ese SQL se muestra solo cuántas ideas tiene, como antes. */
+$('#inscritosBtn').onclick=async()=>{
+  const el=$('#inscritos');
+  const [r,ri]=await Promise.all([admin('tribbi_admin_inscripciones'),admin('tribbi_admin_ideas')]);
+  if(!r.ok){el.innerHTML=`<p class="msg bad">${esc(falloAdmin(r,'No se pudo cargar.'))}</p>`;return}
+  const det={};if(ri.ok&&Array.isArray(ri.d.inscripciones))ri.d.inscripciones.forEach(x=>{det[x.codigo]=x});
+  let l=r.d.inscripciones;if($('#soloPend').checked)l=l.filter(x=>x.estado==='pendiente_pago'||(x.estado==='pagada'&&x.ideas<(ed.min_ideas||1)));
+  const nom={pendiente_pago:'Sin pagar',pagada:'Pagada',cancelada:'Cancelada',excluida:'Excluida'};
+  const sinPagar=l.filter(x=>x.estado==='pendiente_pago').length;
+  const ideasDe=x=>{const d=det[x.codigo];
+    if(!d)return Number(x.ideas)?`${Number(x.ideas)} idea${Number(x.ideas)===1?'':'s'}`:'<span class="tiny">Sin ideas</span>';
+    if(d.dona_a)return `💚 Donación a <b>${esc(d.dona_a)}</b>`;
+    return d.ideas.length?`<ul class="ideas-adm">${d.ideas.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>`:'<span class="tiny">Sin ideas</span>'};
+  el.innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`${sinPagar?`<p class="msg bad" style="margin:8px 0">${sinPagar} sin pagar (en rojo).</p>`:''}${ri.ok?'':'<p class="tiny">Para ver el texto de las ideas, corre 24_admin_ideas.sql en Supabase.</p>'}
+    <div class="scroll"><table><thead><tr><th>Código</th><th>Nombre</th><th>WhatsApp</th><th>Municipio</th><th>Estado</th><th>Ideas de regalo</th><th>Inscripción</th></tr></thead><tbody>${
+    l.map(x=>{const sp=x.estado==='pendiente_pago';
+      return `<tr${sp?' class="sin-pagar"':''}><td class="nw">${esc(x.codigo)}</td><td>${esc(x.nombre)}</td><td class="nw">${esc(x.whatsapp)}</td><td>${esc(x.municipio)}</td><td${sp?' class="est-sp"':''}>${sp?'● ':''}${esc(nom[x.estado]||x.estado)}</td><td>${ideasDe(x)}</td><td class="nw">${esc(diaHora(x.creada_en))}</td></tr>`}).join('')}</tbody></table></div>`;
+};
+$('#soloPend').onchange=()=>{if($('#inscritos').innerHTML)$('#inscritosBtn').click()};
+let correosEspera='';
+$('#esperaBtn').onclick=async()=>{
+  const r=await rpc('tribbi_admin_lista_espera',{p_programa:'bookpal'}),el=$('#espera');
+  if(r.d.error==='sesion'){borrarSesion();volverA='admin';abrirLogin();return}
+  if(!r.ok){el.innerHTML=`<p class="msg bad">${esc(r.d.error==='falta_sql'?'Falta correr 3_lista_espera.sql en Supabase.':falloAdmin(r,'No se pudo cargar.'))}</p>`;return}
+  const l=r.d.personas,nom={adultos:'Para sí',ninos:'Para niños',ambos:'Los dos'};
+  correosEspera=l.map(x=>x.email).join(', ');$('#copiarCorreos').hidden=!l.length;
+  el.innerHTML=`<p class="msg">${Number(r.d.total)} personas apuntadas.</p>`+(l.length?`<div class="scroll"><table><thead><tr><th>Correo</th><th>Libros</th><th>Desde</th></tr></thead><tbody>${
+    l.map(x=>`<tr><td>${esc(x.email)}</td><td>${esc(nom[x.interes]||x.interes)}</td><td class="nw">${esc(diaHora(x.creado_en))}</td></tr>`).join('')}</tbody></table></div>`:'');
+};
+$('#copiarCorreos').onclick=async()=>{try{await navigator.clipboard.writeText(correosEspera);$('#copiarCorreos').textContent='Copiados ✓'}catch(e){prompt('Copia los correos:',correosEspera)}};
+$('#borrarDirBtn').onclick=async()=>{
+  if(!confirm('¿Borrar todas las direcciones de esta edición? No se puede deshacer.'))return;
+  const r=await admin('tribbi_admin_borrar_direcciones'),m=$('#borrarMsg');
+  m.className=r.ok?'msg':'msg bad';m.textContent=r.ok?`Listo: ${r.d.borradas} direcciones borradas.`:falloAdmin(r,'No se pudo borrar.');
+};
+
+route();
+})();
+</script>
+</body>
+</html>
