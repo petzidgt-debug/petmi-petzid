@@ -381,7 +381,7 @@
   var BANNER_AMIGO = {
     activo: true,
     fin: '2026-12-10T23:59:59-06:00',
-    link: 'https://app.revistapetmi.com/tribbi/amigos-petmi-2026/GKFX',
+    link: 'https://app.revistapetmi.com/tribbi/amigos-petmi-2026/TZCU',
     clave: 'petmi_banner_amigo_cerrado'
   };
   function petmiBannerAmigo(header){
