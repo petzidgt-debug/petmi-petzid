@@ -526,6 +526,16 @@ tr.sin-pagar td:first-child{box-shadow:inset 4px 0 0 #D7263D}
     </section>
 
     <section>
+      <h2>Quién le regala a quién</h2>
+      <p class="lead">Cada fila es un regalo del sorteo, con las ideas de la mascota que lo recibe. Solo lo ven las administradoras de PetMi. Las direcciones siguen solo en "Direcciones y envíos".</p>
+      <div class="row"><button class="small-btn" id="parejasBtn">Cargar lista</button>
+        <input class="field" id="parejasBuscar" type="search" placeholder="Buscar nombre, mascota o código" aria-label="Buscar" style="max-width:320px;text-transform:none;letter-spacing:0" hidden>
+        <button class="link-btn" id="parejasCsv" hidden>Descargar CSV</button></div>
+      <p class="msg" id="parejasMsg" role="status"></p>
+      <div id="parejas"></div>
+    </section>
+
+    <section>
       <h2>Registrar regalos</h2>
       <p class="lead">Escribe el código de la etiqueta. Para "Recibido en PetMi" y "Entregado", usa el código que trae el paquete. Para "Rescate entregado", usa el código de quien recibe.</p>
       <div class="row">
@@ -613,7 +623,7 @@ const CONFIG={
   cupon:{codigo:'AMIGOXMAS',monto:25,vence:'31 de enero',tienda:'https://app.revistapetmi.com/tienda.html'}
 };
 const SB=CONFIG.supabaseUrl,KEY=CONFIG.supabaseAnonKey;
-const VERSION_PAGINA='v30';   // súbelo con cada cambio para saber qué versión está publicada
+const VERSION_PAGINA='v31';   // súbelo con cada cambio para saber qué versión está publicada
 const REGISTRO_PETZID='https://app.revistapetmi.com/registro.html';
 /* El intercambio sale de la dirección (?e=identificador); sin ella, el de CONFIG */
 const ED_URL=(new URLSearchParams(location.search).get('e')||'').toLowerCase().replace(/[^a-z0-9-]/g,'');
@@ -2067,6 +2077,45 @@ $('#rutaBtn').onclick=async()=>{
     l.map(x=>`<tr><td class="nw">${esc(x.codigo)}${x.tipo==='rescate'?'<br><span class="tiny">Rescate</span>':''}</td><td>${esc(x.nombre)}</td><td>${esc(x.direccion)}<br><span class="tiny">${esc([x.zona,x.municipio].filter(Boolean).join(', '))}</span></td><td class="nw">${esc(x.whatsapp)}</td></tr>`).join('')}</tbody></table></div>`;
 };
 $('#copiarRuta').onclick=async()=>{try{await navigator.clipboard.writeText(rutaTexto);$('#copiarRuta').textContent='Copiado ✓'}catch(e){prompt('Copia la ruta:',rutaTexto)}};
+/* Quién le regala a quién (29_admin_quien_regala.sql): una fila por regalo, con las ideas de quien recibe. Sin direcciones. */
+let parejas=[];
+const emojiEsp=e=>/gato/i.test(e||'')?'🐱':(e?'🐶':'');
+const quienHTML=(cod,nom,masc,esp)=>`<b>${esc(cod)}</b><br>${esc(nom||'')}${masc?`<br>${emojiEsp(esp)||'🐾'} ${esc(masc)}`:''}`;
+function estadoPareja(x){
+  const t=[];
+  t.push(x.revelada_en?'✓ Descubrió':'Sin descubrir');
+  if(x.dona_a)t.push(x.dona_pagada_en?'✓ Donación hecha':'Donación pendiente');
+  else{t.push(x.recibido_petmi_en?'✓ En PetMi':'Falta llegar a PetMi');if(x.recibido_petmi_en)t.push(x.entregado_en?'✓ Entregado':'Por entregar')}
+  if(x.rescate)t.push('🪽 Rescate');
+  return t.join(' · ');
+}
+function pintarParejas(){
+  const q=($('#parejasBuscar').value||'').trim().toLowerCase();
+  const l=!q?parejas:parejas.filter(x=>[x.da_codigo,x.da_nombre,x.da_mascota,x.recibe_codigo,x.recibe_nombre,x.recibe_mascota].join(' ').toLowerCase().includes(q));
+  $('#parejasMsg').className='msg';$('#parejasMsg').textContent=`${parejas.length} regalos en el sorteo · ${parejas.filter(x=>x.revelada_en).length} ya descubrieron${q?` · ${l.length} coinciden con la búsqueda`:''}`;
+  $('#parejas').innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`<div class="scroll"><table><thead><tr><th>Regala</th><th>Le regala a</th><th>Ideas de regalo</th><th>Estado</th></tr></thead><tbody>${l.map(x=>{
+    const wa=String(x.da_whatsapp||'').replace(/\D/g,'').replace(/^(\d{8})$/,'502$1');
+    return `<tr><td>${quienHTML(x.da_codigo,x.da_nombre,x.da_mascota,x.da_especie)}${wa?`<br><a class="tiny" href="https://wa.me/${esc(wa)}" target="_blank" rel="noopener">💬 ${esc(x.da_whatsapp)}</a>`:''}</td>
+      <td>${quienHTML(x.recibe_codigo,x.recibe_nombre,x.recibe_mascota,x.recibe_especie)}</td>
+      <td>${x.dona_a?`💚 Donación a <b>${esc(x.dona_a)}</b>`:(x.ideas||[]).length?`<ul class="ideas-adm">${x.ideas.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>`:'<span class="tiny">Sin ideas</span>'}</td>
+      <td class="tiny">${esc(estadoPareja(x))}</td></tr>`}).join('')}</tbody></table></div>`;
+}
+$('#parejasBtn').onclick=async()=>{
+  const m=$('#parejasMsg');m.className='msg';m.textContent='Cargando…';
+  const r=await admin('tribbi_admin_asignaciones');
+  if(!r.ok){m.className='msg bad';m.textContent=r.d.error==='falta_sql'?'Falta correr 29_admin_quien_regala.sql en Supabase.':falloAdmin(r,'No se pudo cargar.');return}
+  parejas=r.d.asignaciones||[];$('#parejasBuscar').hidden=$('#parejasCsv').hidden=!parejas.length;
+  if(!parejas.length){m.textContent='Todavía no se ha hecho el sorteo.';$('#parejas').innerHTML='';return}
+  pintarParejas();
+};
+$('#parejasBuscar').addEventListener('input',()=>{if(parejas.length)pintarParejas()});
+$('#parejasCsv').onclick=()=>{
+  const c=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+  const filas=[['Código regala','Persona regala','Mascota regala','WhatsApp regala','Código recibe','Persona recibe','Mascota recibe','Ideas de regalo','Donación a','Estado']]
+    .concat(parejas.map(x=>[x.da_codigo,x.da_nombre,x.da_mascota,x.da_whatsapp,x.recibe_codigo,x.recibe_nombre,x.recibe_mascota,(x.ideas||[]).join(' | '),x.dona_a,estadoPareja(x)]));
+  const blob=new Blob(['\ufeff'+filas.map(f=>f.map(c).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`quien-regala-a-quien-${ED}.csv`;document.body.appendChild(a);a.click();a.remove();
+};
 /* Inscritos: quien no ha pagado va en rojo; las ideas de regalo se ven completas (24_admin_ideas.sql).
    Sin ese SQL se muestra solo cuántas ideas tiene, como antes. */
 $('#inscritosBtn').onclick=async()=>{
