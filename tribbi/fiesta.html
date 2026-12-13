@@ -63,10 +63,20 @@ h1.big{font-size:2.3rem;margin:6px 0 2px;color:var(--red);line-height:1.05}
 .lista{list-style:none;padding:0;margin:16px 0 0;text-align:left;background:var(--card);border:2px solid var(--line);border-radius:18px}
 .lista li{padding:8px 14px;border-top:1px dashed var(--line);display:flex;gap:10px}.lista li:first-child{border-top:0}
 .lista .no{color:var(--muted);text-decoration:line-through}
+.convivio{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;background:var(--soft);border-radius:14px;padding:8px 12px;font-size:.95rem}
+.link-btn{border:0;background:none;color:var(--pine);font-weight:600;cursor:pointer;padding:4px;border-radius:8px}
+.cat .q{font-size:.82rem;color:var(--pine);font-weight:600}
+.cat .q.cero{color:var(--muted)}
+.dado-vista{text-align:center}
+.dado{display:block;margin:18px auto 0;width:min(220px,60vw);aspect-ratio:1;border:0;background:none;padding:0;cursor:pointer}
+.dado svg{width:100%;height:100%;display:block;filter:drop-shadow(0 8px 0 var(--soft))}
+.dado.gira svg{animation:gira .12s linear infinite}
+@keyframes gira{0%{transform:rotate(-12deg) scale(.96)}50%{transform:rotate(12deg) scale(1.04)}100%{transform:rotate(-12deg) scale(.96)}}
+.dado-res{font-size:1.6rem;font-weight:700;color:var(--pine);margin:14px 0 0;min-height:1.6em}
 .confetti{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:20}
 .confetti i{position:absolute;top:-20px;width:10px;height:14px;border-radius:2px;animation:fall 1.8s ease-in forwards}
 @keyframes fall{to{transform:translateY(105vh) rotate(540deg)}}
-@media (prefers-reduced-motion:reduce){.bulb{animation:none}.barra span{transition:none}.confetti{display:none}}
+@media (prefers-reduced-motion:reduce){.dado.gira svg{animation:none}.bulb{animation:none}.barra span{transition:none}.confetti{display:none}}
 </style>
 </head>
 <body>
@@ -79,19 +89,28 @@ h1.big{font-size:2.3rem;margin:6px 0 2px;color:var(--red);line-height:1.05}
     <p class="lead">Juegos para el convivio. Se juegan todos juntos con un solo celular.</p>
     <div class="juegos">
       <button class="juego-card" data-ir="vInicio"><span class="e" aria-hidden="true">🎭</span><span><b>Mímica</b><small>Actúa sin hablar y que tu equipo adivine.</small></span></button>
-      <button class="juego-card" disabled><span class="e" aria-hidden="true">🕵️</span><span><b>Impostor</b><small>Todos saben la palabra… menos uno.</small></span><span class="pronto">Muy pronto</span></button>
-      <button class="juego-card" disabled><span class="e" aria-hidden="true">🎡</span><span><b>Ruleta</b><small>Gira y cae en alguien de la familia.</small></span><span class="pronto">Muy pronto</span></button>
+      <button class="juego-card" data-ir="vDado"><span class="e" aria-hidden="true">🎲</span><span><b>Dado</b><small>Tira un dado para decidir turnos, castigos o premios.</small></span></button>
     </div>
   </section>
 
   <section id="vInicio" hidden>
     <h1 class="big">🎭 Mímica</h1>
     <p class="lead">Una persona actúa sin hablar y los demás adivinan. Pasa el celular en cada turno.</p>
+    <div class="convivio"><span id="convInfo"></span><button class="link-btn" id="nuevoConv" type="button">Empezar convivio nuevo</button></div>
     <p class="lbl">Categorías</p>
     <div class="cats" id="cats"></div>
     <p class="lbl">Tiempo por turno</p>
     <div class="seg" id="tiempos"><button data-t="30" aria-pressed="false">30 s</button><button data-t="60" aria-pressed="true">60 s</button><button data-t="90" aria-pressed="false">90 s</button></div>
     <button class="big-btn" id="empezar">Empezar turno</button>
+    <button class="sec-btn" data-ir="vMenu">← Otros juegos</button>
+  </section>
+
+  <section id="vDado" class="dado-vista" hidden>
+    <h1 class="big">🎲 Dado</h1>
+    <p class="lead">Toca el dado o el botón para tirarlo.</p>
+    <button class="dado" id="dado" type="button" aria-label="Tirar el dado"></button>
+    <p class="dado-res" id="dadoRes" aria-live="polite">&nbsp;</p>
+    <button class="big-btn" id="tirar">Tirar el dado</button>
     <button class="sec-btn" data-ir="vMenu">← Otros juegos</button>
   </section>
 
@@ -116,7 +135,7 @@ h1.big{font-size:2.3rem;margin:6px 0 2px;color:var(--red);line-height:1.05}
 (function(){
 'use strict';
 /* Modo fiesta del Convivio Familiar Moralitos. No usa Supabase ni guarda nada en línea: todo pasa en este celular. */
-const CATS={"canciones": {"e": "🎵", "n": "Canciones", "d": "Hits latinos y clásicos", "p": ["La Macarena", "Despacito", "La bamba", "Bailando", "Vivir mi vida", "Waka Waka", "Gasolina", "Livin' la vida loca", "Hips don't lie", "Mi gente", "Suavemente", "Ella baila sola", "Tusa", "La gozadera", "Danza Kuduro", "Pobre diablo", "Corazón espinado", "Rayando el sol", "Bésame mucho", "El taxi", "La vida es un carnaval", "Color esperanza", "Clavado en un bar", "Labios compartidos", "Me gustas tú", "La camisa negra", "Felices los 4", "Chantaje", "Propuesta indecente", "Provenza", "Pepas", "Oye cómo va", "Cielito lindo", "Guantanamera", "El rey", "Querida", "Baila esta cumbia", "Thriller", "YMCA", "Gangnam Style", "We will rock you", "Bohemian Rhapsody", "Dancing Queen",  "Let it go", "Despeinada", "La chica de humo", "Mi primer millón"]}, "peliculas": {"e": "🎬", "n": "Películas navideñas", "d": "Las de cada diciembre", "p": ["Mi pobre angelito", "Mi pobre angelito 2", "El Grinch", "Elf", "El expreso polar", "Klaus", "Santa Cláusula", "Los fantasmas de Scrooge", "El extraño mundo de Jack", "Milagro en la calle 34", "Duro de matar", "Gremlins", "Frozen", "Love Actually", "El regalo prometido", "Una Navidad de locos", "Cuento de Navidad", "Operación regalo", "El origen de los guardianes", "¡Socorro! Ya es Navidad", "El descanso", "Rodolfo el reno", "Frosty el muñeco de nieve", "El cascanueces", "Krampus", "Fred Claus", "Navidad con los Muppets", "Las crónicas de Navidad", "Un príncipe de Navidad", "Feliz Navidad, Charlie Brown"]}, "chapinas": {"e": "🫔", "n": "Cosas chapinas", "d": "Muy de Guatemala", "p": ["Tamales", "Ponche", "Cohetes", "Quema del diablo", "Fiambre", "Chuchitos", "Marimba", "Camioneta", "Tuk tuk", "Volcán de Fuego", "Lago de Atitlán", "Rellenitos", "Atol de elote", "Piñata", "Posada", "Champurradas", "Tortillas con frijol", "Mercado", "Barrilete gigante", "Chicharrones", "Pepián", "Tikal", "Antigua Guatemala", "Quetzal", "Pollo Campero", "Shuco", "Tostadas", "Elote loco", "Mangos con pepita", "Chocolate de Cobán", "Alfombra de Semana Santa", "Procesión", "Torito de feria", "Baile del venado", "Chapulín", "Jocotes", "Molletes", "Buñuelos", "Chocobanano", "Helado de garrafa", "Feria de Jocotenango", "Volcán de Pacaya", "Café de Guatemala", "Güipil", "Mercado de Chichicastenango"]}, "animales": {"e": "🐶", "n": "Animales", "d": "Para chicos y grandes", "p": ["Perro persiguiendo su cola", "Gato enojado", "Loro que habla", "Tortuga", "Canguro", "Pingüino", "Perezoso", "Quetzal", "Pez en la pecera", "Conejo", "Pulpo", "Elefante", "Gallina", "Serpiente", "Mono", "Perro pidiendo comida", "Gato bañándose", "Perro al que bañan", "Hámster en su rueda", "Caballo", "Vaca", "Cerdo", "Pato", "Jirafa", "León", "Cocodrilo", "Mariposa", "Abeja", "Murciélago", "Búho", "Flamenco", "Foca", "Delfín", "Tiburón", "Cangrejo", "Rana", "Gusano", "Avestruz", "Perro que encuentra un hueso", "Gato que tira cosas de la mesa"]}};
+const CATS={"canciones": {"e": "🎵", "n": "Canciones", "d": "Hits latinos y clásicos", "p": ["La Macarena", "Despacito", "La bamba", "Bailando", "Vivir mi vida", "Waka Waka", "Gasolina", "Livin' la vida loca", "Hips don't lie", "Mi gente", "Suavemente", "Ella baila sola", "Tusa", "La gozadera", "Danza Kuduro", "Pobre diablo", "Corazón espinado", "Rayando el sol", "Bésame mucho", "El taxi", "La vida es un carnaval", "Color esperanza", "Clavado en un bar", "Labios compartidos", "Me gustas tú", "La camisa negra", "Felices los 4", "Chantaje", "Propuesta indecente", "Provenza", "Pepas", "Oye cómo va", "Cielito lindo", "Guantanamera", "El rey", "Querida", "Baila esta cumbia", "Thriller", "YMCA", "Gangnam Style", "We will rock you", "Bohemian Rhapsody", "Dancing Queen", "Let it go", "Despeinada", "La chica de humo", "Mi primer millón", "Aserejé", "La bicicleta", "Vivir sin aire", "De música ligera", "Ojalá que llueva café", "El venado", "Mambo No. 5", "Single Ladies", "Billie Jean", "Uptown Funk", "Happy", "Macho Man", "I will survive", "Tití me preguntó", "Hawái", "Calma", "Échame la culpa", "Súbeme la radio", "Robarte un beso", "Amor eterno", "Lamento boliviano", "Matador", "Cómo te voy a olvidar", "La negra Tomasa", "El baile del perrito", "Payaso de rodeo", "Tiburón", "Rata de dos patas", "Sopa de caracol", "La cucaracha", "El meneíto", "Baby shark", "Ritmo de la noche"]}, "peliculas": {"e": "🎬", "n": "Películas", "d": "Navideñas y clásicos familiares", "p": ["Mi pobre angelito", "Mi pobre angelito 2", "El Grinch", "Elf", "El expreso polar", "Klaus", "Santa Cláusula", "Los fantasmas de Scrooge", "El extraño mundo de Jack", "Milagro en la calle 34", "Duro de matar", "Gremlins", "Frozen", "Love Actually", "El regalo prometido", "Una Navidad de locos", "Cuento de Navidad", "Operación regalo", "El origen de los guardianes", "¡Socorro! Ya es Navidad", "El descanso", "Rodolfo el reno", "Frosty el muñeco de nieve", "El cascanueces", "Krampus", "Fred Claus", "Navidad con los Muppets", "Las crónicas de Navidad", "Un príncipe de Navidad", "Feliz Navidad, Charlie Brown", "El Rey León", "Toy Story", "Buscando a Nemo", "Shrek", "Coco", "Titanic", "Harry Potter", "Jurassic Park", "Star Wars", "Los Increíbles", "Up", "Intensamente", "Ratatouille", "Cars", "Madagascar", "La era de hielo", "Mi villano favorito", "Minions", "Encanto", "Moana", "Aladdín", "La sirenita", "La bella y la bestia", "Cenicienta", "Blancanieves", "El libro de la selva", "Dumbo", "Bambi", "Pinocho", "Spider-Man", "Batman", "Superman", "Avengers", "Rocky", "Karate Kid", "E.T.", "Volver al futuro", "Indiana Jones", "Piratas del Caribe", "Matrix", "Tiburón", "King Kong", "Mary Poppins", "Mamma Mia", "Grease", "El mago de Oz", "Kung Fu Panda", "Monsters Inc.", "Los Pitufos", "Rápido y furioso"]}, "chapinas": {"e": "🫔", "n": "Cosas chapinas", "d": "Muy de Guatemala", "p": ["Tamales", "Ponche", "Cohetes", "Quema del diablo", "Fiambre", "Chuchitos", "Marimba", "Camioneta", "Tuk tuk", "Volcán de Fuego", "Lago de Atitlán", "Rellenitos", "Atol de elote", "Piñata", "Posada", "Champurradas", "Tortillas con frijol", "Mercado", "Barrilete gigante", "Chicharrones", "Pepián", "Tikal", "Antigua Guatemala", "Quetzal", "Pollo Campero", "Shuco", "Tostadas", "Elote loco", "Mangos con pepita", "Chocolate de Cobán", "Alfombra de Semana Santa", "Procesión", "Torito de feria", "Baile del venado", "Chapulín", "Jocotes", "Molletes", "Buñuelos", "Chocobanano", "Helado de garrafa", "Feria de Jocotenango", "Volcán de Pacaya", "Café de Guatemala", "Güipil", "Mercado de Chichicastenango", "Kak'ik", "Jocón", "Hilachas", "Revolcado", "Paches", "Tamalitos de chipilín", "Plátanos en mole", "Frijoles volteados", "Garnachas", "Enchiladas", "Dobladas", "Horchata", "Agua de rosa de Jamaica", "Arroz con leche", "Atol de shuco", "Semuc Champey", "Río Dulce", "Monterrico", "Esquipulas", "Cerro de la Cruz", "Torre del Reformador", "Palacio Nacional", "Mercado Central", "Zoológico La Aurora", "Xocomil", "Cucuruchos", "Heladero con campanita", "Lustrador de zapatos", "Marimbero", "Clásico Rojos contra Cremas", "Ayudante de camioneta", "Tortillera echando tortillas", "Comprar en la tienda de la esquina", "Pastorela", "Nacimiento con aserrín"]}, "animales": {"e": "🐶", "n": "Animales", "d": "Para chicos y grandes", "p": ["Perro persiguiendo su cola", "Gato enojado", "Loro que habla", "Tortuga", "Canguro", "Pingüino", "Perezoso", "Quetzal", "Pez en la pecera", "Conejo", "Pulpo", "Elefante", "Gallina", "Serpiente", "Mono", "Perro pidiendo comida", "Gato bañándose", "Perro al que bañan", "Hámster en su rueda", "Caballo", "Vaca", "Cerdo", "Pato", "Jirafa", "León", "Cocodrilo", "Mariposa", "Abeja", "Murciélago", "Búho", "Flamenco", "Foca", "Delfín", "Tiburón", "Cangrejo", "Rana", "Gusano", "Avestruz", "Perro que encuentra un hueso", "Gato que tira cosas de la mesa", "Gorila", "Koala", "Panda", "Oso polar", "Ardilla", "Zorro", "Lobo aullando", "Camello", "Hipopótamo", "Rinoceronte", "Cebra", "Tigre", "Leopardo", "Gallo cantando", "Pavo real", "Colibrí", "Águila", "Pájaro carpintero", "Caracol", "Hormiga", "Araña", "Escorpión", "Mosquito", "Ballena", "Medusa", "Estrella de mar", "Langosta", "Oveja", "Burro", "Cabra", "Pollito saliendo del huevo", "Perro que da la pata", "Gato que ronronea", "Perro que mueve la cola", "Gato que se estira", "Perro durmiendo", "Ratón", "Mapache", "Armadillo", "Tucán"]}};
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const reduced=(typeof matchMedia==='function')&&matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -130,28 +149,51 @@ function confetti(){
   document.body.appendChild(c);setTimeout(()=>c.remove(),3200);
 }
 let sel=new Set(Object.keys(CATS)),tiempo=60,mazo=[],t=0,timer=null,hechas=[],actual=null;
-const vistas=['vMenu','vInicio','vCuenta','vJuego','vFin'];
+const vistas=['vMenu','vInicio','vDado','vCuenta','vJuego','vFin'];
 const ver=v=>{vistas.forEach(x=>$('#'+x).hidden=x!==v);$('#volver').hidden=v==='vJuego'||v==='vCuenta';window.scrollTo(0,0)};
-document.addEventListener('click',e=>{const b=e.target.closest('[data-ir]');if(b&&!b.disabled){clearInterval(timer);ver(b.dataset.ir)}});
-function pintarCats(){$('#cats').innerHTML=Object.entries(CATS).map(([k,c])=>`<button class="cat" data-k="${k}" aria-pressed="${sel.has(k)}"><span class="e" aria-hidden="true">${c.e}</span><b>${esc(c.n)}</b><small>${esc(c.d)}</small></button>`).join('');$('#empezar').disabled=!sel.size}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-ir]');if(b&&!b.disabled){clearInterval(timer);ver(b.dataset.ir);if(b.dataset.ir==='vInicio')pintarCats();if(b.dataset.ir==='vDado'&&!$('#dado').innerHTML)pintarDado(6)}});
+const CATS_LIBRES=()=>[...sel].reduce((n,k)=>n+quedan(k),0);
+function pintarCats(){$('#cats').innerHTML=Object.entries(CATS).map(([k,c])=>{const n=quedan(k);return `<button class="cat" data-k="${k}" aria-pressed="${sel.has(k)}"><span class="e" aria-hidden="true">${c.e}</span><b>${esc(c.n)}</b><small>${esc(c.d)}</small><span class="q${n?'':' cero'}">${n?`${n} por adivinar`:'¡Todas adivinadas!'}</span></button>`}).join('');$('#empezar').disabled=!sel.size;pintarConv()}
 $('#cats').addEventListener('click',e=>{const b=e.target.closest('[data-k]');if(!b)return;sel.has(b.dataset.k)?sel.delete(b.dataset.k):sel.add(b.dataset.k);pintarCats()});
 $('#tiempos').addEventListener('click',e=>{const b=e.target.closest('[data-t]');if(!b)return;tiempo=+b.dataset.t;document.querySelectorAll('#tiempos button').forEach(x=>x.setAttribute('aria-pressed',String(x===b)))});
-/* No repetir tarjetas en la misma noche (se recuerda mientras la pestaña siga abierta) */
-const usadas=new Set((()=>{try{return JSON.parse(sessionStorage.getItem('moralitos_mimica')||'[]')}catch(e){return []}})());
-const guardarUsadas=()=>{try{sessionStorage.setItem('moralitos_mimica',JSON.stringify([...usadas]))}catch(e){}};
-function barajar(){mazo=[];sel.forEach(k=>CATS[k].p.forEach(p=>{if(!usadas.has(p))mazo.push({k,p})}));
-  if(!mazo.length){usadas.clear();sel.forEach(k=>CATS[k].p.forEach(p=>mazo.push({k,p})))}
+/* Convivio = una partida guardada en este celular. Lo adivinado no vuelve a salir; lo que se pasa regresa al mazo.
+   Se empieza de nuevo con "Empezar convivio nuevo" o solo, 12 horas después de empezar. */
+const K='moralitos_fiesta_convivio',DOCE_H=12*3600*1000;
+let conv=(()=>{try{const c=JSON.parse(localStorage.getItem(K)||'null');if(c&&Array.isArray(c.adivinadas)&&Date.now()-c.inicio<DOCE_H)return c}catch(e){}return null})()||{inicio:Date.now(),adivinadas:[]};
+let adiv=new Set(conv.adivinadas);
+const guardarConv=()=>{conv.adivinadas=[...adiv];try{localStorage.setItem(K,JSON.stringify(conv))}catch(e){}};
+guardarConv();
+function pintarConv(){const n=adiv.size;$('#convInfo').textContent=n?`Este convivio: ${n} adivinada${n===1?'':'s'}`:'Convivio nuevo: todas las tarjetas disponibles'}
+$('#nuevoConv').onclick=()=>{if(adiv.size&&!confirm('¿Empezar un convivio nuevo? Vuelven a salir todas las tarjetas.'))return;adiv=new Set();conv={inicio:Date.now(),adivinadas:[]};guardarConv();mazo=[];pintarCats()};
+const quedan=k=>CATS[k].p.filter(p=>!adiv.has(p)).length;
+let mazoCats='';
+function barajar(){mazo=[];sel.forEach(k=>CATS[k].p.forEach(p=>{if(!adiv.has(p))mazo.push({k,p})}));mazoCats=[...sel].sort().join(',');
   for(let i=mazo.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[mazo[i],mazo[j]]=[mazo[j],mazo[i]]}}
-function siguiente(){if(!mazo.length)barajar();const c=mazo.pop();usadas.add(c.p);guardarUsadas();$('#cat').textContent=CATS[c.k].e+' '+CATS[c.k].n;$('#pal').textContent=c.p;return c}
-function empezar(){barajar();hechas=[];let n=3;ver('vCuenta');$('#vCuenta').textContent=n;
+function siguiente(){
+  if(!mazo.length)barajar();          // se acabó el mazo: vuelven las que se pasaron
+  if(!mazo.length)return null;        // ya adivinaron todas las de estas categorías
+  const c=mazo.pop();$('#cat').textContent=CATS[c.k].e+' '+CATS[c.k].n;$('#pal').textContent=c.p;return c}
+function empezar(){if(!mazo.length||mazoCats!==[...sel].sort().join(','))barajar();if(!mazo.length){alert('¡Ya adivinaron todas las tarjetas de estas categorías! Elige otras o empieza un convivio nuevo.');return}hechas=[];let n=3;ver('vCuenta');$('#vCuenta').textContent=n;
   const iv=setInterval(()=>{n--;if(n>0)$('#vCuenta').textContent=n;else{clearInterval(iv);jugar()}},800)}
-function jugar(){ver('vJuego');t=tiempo;actual=siguiente();const b=$('#barra');b.style.transition='none';b.style.width='100%';void b.offsetWidth;b.style.transition='';pintar();
+function jugar(){ver('vJuego');t=tiempo;actual=siguiente();if(!actual){terminar();return}const b=$('#barra');b.style.transition='none';b.style.width='100%';void b.offsetWidth;b.style.transition='';pintar();
   clearInterval(timer);timer=setInterval(()=>{t--;pintar();if(t<=0)terminar()},1000)}
 function pintar(){$('#seg').textContent=`⏱ ${t} s`;$('#barra').style.width=(t/tiempo*100)+'%';$('#pts').textContent=`${hechas.filter(h=>h.ok).length} adivinadas`}
-function marcar(ok){if(!actual||t<=0)return;hechas.push({p:actual.p,ok});try{navigator.vibrate&&navigator.vibrate(ok?60:[30,40,30])}catch(e){}actual=siguiente();pintar()}
-function terminar(){clearInterval(timer);try{navigator.vibrate&&navigator.vibrate([200,100,200])}catch(e){}ver('vFin');const ok=hechas.filter(h=>h.ok);$('#total').textContent=ok.length;
+function marcar(ok){if(!actual||t<=0)return;hechas.push({p:actual.p,ok});if(ok){adiv.add(actual.p);guardarConv()}try{navigator.vibrate&&navigator.vibrate(ok?60:[30,40,30])}catch(e){}actual=siguiente();if(!actual){terminar();return}pintar()}
+function terminar(){clearInterval(timer);if(t<0)t=0;try{navigator.vibrate&&navigator.vibrate([200,100,200])}catch(e){}ver('vFin');const ok=hechas.filter(h=>h.ok);$('#total').textContent=ok.length;
   if(ok.length)confetti();
-  $('#lista').innerHTML=hechas.length?hechas.map(h=>`<li>${h.ok?'✅':'⏭️'} <span class="${h.ok?'':'no'}">${esc(h.p)}</span></li>`).join(''):'<li>No hubo tarjetas en este turno.</li>'}
+  $('#lista').innerHTML=hechas.length?hechas.map(h=>`<li>${h.ok?'✅':'⏭️'} <span class="${h.ok?'':'no'}">${esc(h.p)}</span></li>`).join(''):'<li>No hubo tarjetas en este turno.</li>';if(!CATS_LIBRES())$('#lista').insertAdjacentHTML('beforeend','<li>🎉 ¡Adivinaron todas las tarjetas de estas categorías!</li>')}
+/* Dado: un solo dado de 6 caras */
+const PUNTOS={1:[[50,50]],2:[[28,28],[72,72]],3:[[28,28],[50,50],[72,72]],4:[[28,28],[72,28],[28,72],[72,72]],5:[[28,28],[72,28],[50,50],[28,72],[72,72]],6:[[28,26],[72,26],[28,50],[72,50],[28,74],[72,74]]};
+function pintarDado(n){$('#dado').innerHTML=`<svg viewBox="0 0 100 100" aria-hidden="true"><rect x="4" y="4" width="92" height="92" rx="20" fill="#fff" stroke="#D7263D" stroke-width="5"/>${PUNTOS[n].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="8.5" fill="${n===1?'#D7263D':'#1E3A2F'}"/>`).join('')}</svg>`}
+let girando=false;
+function tirar(){
+  if(girando)return;girando=true;const d=$('#dado'),final=1+Math.floor(Math.random()*6);$('#dadoRes').innerHTML='&nbsp;';
+  try{navigator.vibrate&&navigator.vibrate(40)}catch(e){}
+  if(reduced){pintarDado(final);fin();return}
+  d.classList.add('gira');let k=0;const iv=setInterval(()=>{pintarDado(1+Math.floor(Math.random()*6));if(++k>=10){clearInterval(iv);d.classList.remove('gira');pintarDado(final);fin()}},70);
+  function fin(){girando=false;$('#dadoRes').textContent=`Salió ${final}`;try{navigator.vibrate&&navigator.vibrate([60,40,60])}catch(e){}}
+}
+$('#dado').onclick=tirar;$('#tirar').onclick=tirar;
 $('#empezar').onclick=empezar;$('#otro').onclick=empezar;$('#ok').onclick=()=>marcar(true);$('#pasar').onclick=()=>marcar(false);
 pintarCats();ver('vMenu');
 })();
