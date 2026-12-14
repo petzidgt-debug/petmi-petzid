@@ -313,6 +313,15 @@ tr.sin-pagar td:first-child{box-shadow:inset 4px 0 0 #D7263D}
 #peFrame{display:block;width:100%;height:850px;border:0}
 .pago-embed .msg{margin:8px 14px 0}
 .pe-pie{margin:8px 14px 12px!important}
+/* Panel: quién le regala a quién */
+.parejas-tabla{min-width:1180px}
+.parejas-tabla td{min-width:110px}
+.parejas-tabla a.tiny{white-space:nowrap}
+.adm-masc{display:flex;gap:10px;align-items:flex-start;min-width:220px}
+.adm-foto{flex:none;width:64px;height:64px;border-radius:12px;overflow:hidden;display:grid;place-items:center;background:var(--soft);font-size:1.8rem}
+.adm-foto img{width:100%;height:100%;object-fit:cover;display:block}
+.adm-desc{margin:4px 0 0;font-style:italic;max-width:30ch;overflow-wrap:anywhere}
+.adm-ent{min-width:240px;max-width:300px;overflow-wrap:anywhere}
 /* Varias mascotas por persona */
 .fam-tabs{display:flex;gap:8px;overflow-x:auto;margin:18px 0 0;padding:2px 2px 6px;scrollbar-width:thin}
 .fam-tabs button{flex:none;display:flex;align-items:center;gap:8px;border:2px solid var(--line);background:var(--card);color:inherit;border-radius:999px;padding:4px 14px 4px 4px;font:inherit;font-weight:600;cursor:pointer}
@@ -527,9 +536,9 @@ tr.sin-pagar td:first-child{box-shadow:inset 4px 0 0 #D7263D}
 
     <section>
       <h2>Quién le regala a quién</h2>
-      <p class="lead">Cada fila es un regalo del sorteo, con las ideas de la mascota que lo recibe. Solo lo ven las administradoras de PetMi. Las direcciones siguen solo en "Direcciones y envíos".</p>
+      <p class="lead">Cada fila es un regalo del sorteo: quién regala, la mascota que lo recibe con su foto y sus datos, la dirección de entrega y sus ideas. Solo lo ven las administradoras de PetMi, y cada vez que se carga queda registrado porque trae direcciones.</p>
       <div class="row"><button class="small-btn" id="parejasBtn">Cargar lista</button>
-        <input class="field" id="parejasBuscar" type="search" placeholder="Buscar nombre, mascota o código" aria-label="Buscar" style="max-width:320px;text-transform:none;letter-spacing:0" hidden>
+        <input class="field" id="parejasBuscar" type="search" placeholder="Buscar nombre, mascota o lugar" aria-label="Buscar" style="max-width:320px;text-transform:none;letter-spacing:0" hidden>
         <button class="link-btn" id="parejasCsv" hidden>Descargar CSV</button></div>
       <p class="msg" id="parejasMsg" role="status"></p>
       <div id="parejas"></div>
@@ -623,7 +632,7 @@ const CONFIG={
   cupon:{codigo:'AMIGOXMAS',monto:25,vence:'31 de enero',tienda:'https://app.revistapetmi.com/tienda.html'}
 };
 const SB=CONFIG.supabaseUrl,KEY=CONFIG.supabaseAnonKey;
-const VERSION_PAGINA='v31';   // súbelo con cada cambio para saber qué versión está publicada
+const VERSION_PAGINA='v32';   // súbelo con cada cambio para saber qué versión está publicada
 const REGISTRO_PETZID='https://app.revistapetmi.com/registro.html';
 /* El intercambio sale de la dirección (?e=identificador); sin ella, el de CONFIG */
 const ED_URL=(new URLSearchParams(location.search).get('e')||'').toLowerCase().replace(/[^a-z0-9-]/g,'');
@@ -2089,16 +2098,36 @@ function estadoPareja(x){
   if(x.rescate)t.push('🪽 Rescate');
   return t.join(' · ');
 }
+const waNum=w=>String(w||'').replace(/\D/g,'').replace(/^(\d{8})$/,'502$1');
+const waLinkAdm=w=>{const n=waNum(w);return n?`<br><a class="tiny" href="https://wa.me/${esc(n)}" target="_blank" rel="noopener">💬 ${esc(w)}</a>`:''};
+function mascotaRecibeHTML(x){
+  if(!x.recibe_mascota)return '<span class="tiny">Sin mascota</span>';
+  const foto=fotoOk(x.recibe_foto)?`<a class="adm-foto" href="${esc(x.recibe_foto)}" target="_blank" rel="noopener" title="Ver foto grande"><img src="${esc(x.recibe_foto)}" alt="" loading="lazy" onerror="this.replaceWith(document.createTextNode('${emojiEsp(x.recibe_especie)||'🐾'}'))"></a>`
+    :`<span class="adm-foto sin" aria-hidden="true">${emojiEsp(x.recibe_especie)||'🐾'}</span>`;
+  const sub=[x.recibe_especie,x.recibe_raza].filter(v=>v&&String(v).trim()).map(esc).join(' · ');
+  return `<div class="adm-masc">${foto}<div><b>${esc(x.recibe_mascota)}</b>${sub?`<br><span class="tiny">${sub}</span>`:''}
+    ${x.recibe_descripcion?`<p class="adm-desc">“${esc(x.recibe_descripcion)}”</p>`:'<p class="adm-desc tiny">Sin descripción</p>'}</div></div>`;
+}
+function entregaHTML(x){
+  if(x.dona_a)return '<span class="tiny">No recibe paquete (pidió donación)</span>';
+  const lugar=[x.lugar,x.zona?'zona '+x.zona:''].filter(Boolean).map(esc).join(', ');
+  const modo=x.entrega_modo==='punto'?'📍 Punto de entrega'+(x.entrega_nota?`: ${esc(x.entrega_nota)}`:'')
+    :x.entrega_modo==='domicilio'?'✓ Dirección confirmada':'Dirección por confirmar';
+  return `${lugar?`<b>${lugar}</b><br>`:'<b>Sin lugar</b><br>'}${x.direccion?esc(x.direccion):'<span class="tiny">Sin dirección</span>'}
+    ${x.ubicacion?`<br><a class="tiny" href="https://maps.google.com/?q=${esc(x.ubicacion)}" target="_blank" rel="noopener">📍 Ver en el mapa</a>`:''}
+    <br><span class="tiny">Envío ${q(x.envio_q)} · ${modo}</span>`;
+}
 function pintarParejas(){
-  const q=($('#parejasBuscar').value||'').trim().toLowerCase();
-  const l=!q?parejas:parejas.filter(x=>[x.da_codigo,x.da_nombre,x.da_mascota,x.recibe_codigo,x.recibe_nombre,x.recibe_mascota].join(' ').toLowerCase().includes(q));
-  $('#parejasMsg').className='msg';$('#parejasMsg').textContent=`${parejas.length} regalos en el sorteo · ${parejas.filter(x=>x.revelada_en).length} ya descubrieron${q?` · ${l.length} coinciden con la búsqueda`:''}`;
-  $('#parejas').innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`<div class="scroll"><table><thead><tr><th>Regala</th><th>Le regala a</th><th>Ideas de regalo</th><th>Estado</th></tr></thead><tbody>${l.map(x=>{
-    const wa=String(x.da_whatsapp||'').replace(/\D/g,'').replace(/^(\d{8})$/,'502$1');
-    return `<tr><td>${quienHTML(x.da_codigo,x.da_nombre,x.da_mascota,x.da_especie)}${wa?`<br><a class="tiny" href="https://wa.me/${esc(wa)}" target="_blank" rel="noopener">💬 ${esc(x.da_whatsapp)}</a>`:''}</td>
-      <td>${quienHTML(x.recibe_codigo,x.recibe_nombre,x.recibe_mascota,x.recibe_especie)}</td>
+  const q2=($('#parejasBuscar').value||'').trim().toLowerCase();
+  const l=!q2?parejas:parejas.filter(x=>[x.da_codigo,x.da_nombre,x.da_mascota,x.recibe_codigo,x.recibe_nombre,x.recibe_mascota,x.lugar,x.direccion].join(' ').toLowerCase().includes(q2));
+  $('#parejasMsg').className='msg';$('#parejasMsg').textContent=`${parejas.length} regalos en el sorteo · ${parejas.filter(x=>x.revelada_en).length} ya descubrieron${q2?` · ${l.length} coinciden con la búsqueda`:''}`;
+  $('#parejas').innerHTML=!l.length?'<p class="msg">No hay nadie en esta lista.</p>':`<div class="scroll"><table class="parejas-tabla"><thead><tr><th>Regala</th><th>Le regala a</th><th>Mascota que recibe</th><th>Entrega</th><th>Ideas de regalo</th><th>Estado</th></tr></thead><tbody>${l.map(x=>`<tr>
+      <td>${quienHTML(x.da_codigo,x.da_nombre,x.da_mascota,x.da_especie)}${waLinkAdm(x.da_whatsapp)}</td>
+      <td><b>${esc(x.recibe_codigo)}</b><br>${esc(x.recibe_nombre||'')}${waLinkAdm(x.recibe_whatsapp)}</td>
+      <td>${mascotaRecibeHTML(x)}</td>
+      <td class="adm-ent">${entregaHTML(x)}</td>
       <td>${x.dona_a?`💚 Donación a <b>${esc(x.dona_a)}</b>`:(x.ideas||[]).length?`<ul class="ideas-adm">${x.ideas.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>`:'<span class="tiny">Sin ideas</span>'}</td>
-      <td class="tiny">${esc(estadoPareja(x))}</td></tr>`}).join('')}</tbody></table></div>`;
+      <td class="tiny">${esc(estadoPareja(x))}</td></tr>`).join('')}</tbody></table></div>`;
 }
 $('#parejasBtn').onclick=async()=>{
   const m=$('#parejasMsg');m.className='msg';m.textContent='Cargando…';
@@ -2111,8 +2140,10 @@ $('#parejasBtn').onclick=async()=>{
 $('#parejasBuscar').addEventListener('input',()=>{if(parejas.length)pintarParejas()});
 $('#parejasCsv').onclick=()=>{
   const c=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
-  const filas=[['Código regala','Persona regala','Mascota regala','WhatsApp regala','Código recibe','Persona recibe','Mascota recibe','Ideas de regalo','Donación a','Estado']]
-    .concat(parejas.map(x=>[x.da_codigo,x.da_nombre,x.da_mascota,x.da_whatsapp,x.recibe_codigo,x.recibe_nombre,x.recibe_mascota,(x.ideas||[]).join(' | '),x.dona_a,estadoPareja(x)]));
+  const modo=x=>x.entrega_modo==='punto'?'Punto de entrega'+(x.entrega_nota?': '+x.entrega_nota:''):x.entrega_modo==='domicilio'?'Dirección confirmada':'Por confirmar';
+  const filas=[['Código regala','Persona regala','Mascota regala','WhatsApp regala','Código recibe','Persona recibe','WhatsApp recibe','Mascota recibe','Especie','Raza','Descripción','Foto','Lugar','Zona','Dirección','Ubicación (mapa)','Envío Q','Entrega','Ideas de regalo','Donación a','Estado']]
+    .concat(parejas.map(x=>[x.da_codigo,x.da_nombre,x.da_mascota,x.da_whatsapp,x.recibe_codigo,x.recibe_nombre,x.recibe_whatsapp,x.recibe_mascota,x.recibe_especie,x.recibe_raza,x.recibe_descripcion,x.recibe_foto,
+      x.lugar,x.zona,x.direccion,x.ubicacion?'https://maps.google.com/?q='+x.ubicacion:'',x.envio_q,x.dona_a?'Donación (sin paquete)':modo(x),(x.ideas||[]).join(' | '),x.dona_a,estadoPareja(x)]));
   const blob=new Blob(['\ufeff'+filas.map(f=>f.map(c).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`quien-regala-a-quien-${ED}.csv`;document.body.appendChild(a);a.click();a.remove();
 };
